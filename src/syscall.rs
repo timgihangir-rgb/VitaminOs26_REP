@@ -33,6 +33,17 @@
 //!  18 userdel(name) -> i32            (только root)
 //!  19 exec(path, argc, argv) -> pid   (от uid вызывающего)
 //!  20 wait(pid) -> 0                   (блокируется до конца задачи)
+//!  33 ioperm(port, count, enable) -> 0/-1 (только root)
+//!  34 net_state(sid) -> состояние TCP
+//!  35 disk_list(buf, max) -> диск. Список целевых дисков для установщика.
+//!  36 bin_list(buf, max) -> байт. Имена /bin через '\n'.
+//!  37 install(index, drop, name, password) -> 0/ошибка (только root).
+//!  38 reboot()                        (только root, не возвращается)
+//!  39 login(name, password) -> uid/-код (только root; для /bin/login)
+//!  40 vfs_append(path, data, len) -> 0/-1 (дозапись; файл создаёт, если нет)
+//!  41 proc_list(buf, max) -> задач. Заполняет buf записями UserProc (64 б).
+//!  42 kill(pid) -> 0/-1 (root или владелец задачи; себя и pid 0 нельзя)
+//!  43 sysinfo(buf, max) -> 0/-1. Счётчики для /bin/top (UserSysInfo, 64 б).
 //!
 //!   net_* — НЕ-блокирующие: ядро продвигает TCP-состояние и возвращает
 //!   NET_EAGAIN (-2), когда ждёт сети; программа сама повторяет вызов со
@@ -43,9 +54,13 @@
 //! 15 push'ей — это r15, поэтому индексы (rsp[0]..rsp[14]) идут от r15 к rax:
 //!   [0]=r15 [1]=r14 [2]=r13 [3]=r12 [4]=r11 [5]=r10 [6]=r9 [7]=r8
 //!   [8]=rbx [9]=rbp [10]=rdi [11]=rsi [12]=rdx [13]=rcx [14]=rax
+//!
+//! Пятый аргумент SysV (r8) лежит в слоте **[7]**, а не в [14]: [14] — это
+//! номер системного вызова в rax. Это важно для SYS_GFX_RECT/TEXT.
 
 use alloc::string::ToString;
 use core::arch::global_asm;
+use core::cmp;
 
 pub const SYS_TICKS: usize = 0;
 pub const SYS_HLT: usize = 1;
@@ -85,6 +100,70 @@ pub const SYS_WAIT: usize = 20;
 /// al вынужден сочинять вызов `int 80h` + rax=33).
 pub const SYS_IOPERM: usize = 33;
 pub const SYS_NET_STATE: usize = 34;
+/// disk_list(buf, max) -> число дисков. Заполняет буфер структурами
+/// UserDisk (64 байта, раскладка — programs/installer/main.c).
+pub const SYS_DISK_LIST: usize = 35;
+/// bin_list(buf, max) -> байт записано. Имена файлов /bin через '\n'.
+pub const SYS_BIN_LIST: usize = 36;
+/// install(index, drop, name, password) -> 0 / код ошибки. Только root.
+/// index — номер в списке disk_list (без live-диска), drop — имена программ
+/// через '\n', которые на цель не ставить.
+pub const SYS_INSTALL: usize = 37;
+/// reboot() — перезагрузка. Только root, не возвращается.
+pub const SYS_REBOOT: usize = 38;
+/// login(name, password) -> uid / -1. Проверяет пару имя/пароль для
+/// программы входа и запоминает выбранную учётную запись; сеанс переключает
+/// ядро после выхода /bin/login. Только root.
+pub const SYS_LOGIN: usize = 39;
+/// vfs_append(path, data, len) -> 0/-1. Дозаписывает в конец файла, создавая
+/// его при отсутствии. Парная к vfs_write: тот перезаписывает файл целиком и
+/// ограничен 64 КиБ за вызов, а дозапись позволяет сохранять большие файлы
+/// кусками (wget/web пишут первый кусок через vfs_write, остальные — сюда).
+pub const SYS_VFS_APPEND: usize = 40;
+/// proc_list(buf, max) -> число задач. Каждая запись — 64 байта, раскладка
+/// совпадает с `struct vu_proc` в programs/common/vitauser.h.
+pub const SYS_PROC_LIST: usize = 41;
+/// kill(pid) -> 0/-1. Root может убить любую задачу, обычный пользователь —
+/// только свою; pid 0 и собственную задачу убить нельзя.
+pub const SYS_KILL: usize = 42;
+/// sysinfo(buf, max) -> 0/-1. Системные счётчики (тики, память, куча, число
+/// задач) для шапки /bin/top. Раскладка — `struct vu_sysinfo`.
+pub const SYS_SYSINFO: usize = 43;
+
+// ─── Графическая оболочка (desktop) ─────────────────────────────────────────
+// Примитивы рисования работают с линейным кадровым буфером, который ядро
+// отображает при загрузке (multiboot2-тег 8). Текстовый композитор на время
+// графического сеанса снимается с кадра — см. src/gfx.rs и src/fb.rs.
+/// gfx_info(buf16) -> ширина или -1. buf: [w, h, bpp, active].
+pub const SYS_GFX_INFO: usize = 44;
+/// gfx_enable() -> 0 / -1 (нет линейного кадрового буфера).
+pub const SYS_GFX_ENABLE: usize = 45;
+/// gfx_disable() -> 0.
+pub const SYS_GFX_DISABLE: usize = 46;
+/// gfx_clear(color) -> 0. Цвет в формате ARGB (0xAARRGGBB).
+pub const SYS_GFX_CLEAR: usize = 47;
+/// gfx_rect(x, y, w, h, color) -> 0.
+pub const SYS_GFX_RECT: usize = 48;
+/// gfx_text(x, y, ch, fg, bg) -> 0. Глиф 8x16, coords в пикселях.
+pub const SYS_GFX_TEXT: usize = 49;
+/// gfx_pixel(x, y, color) -> 0.
+pub const SYS_GFX_PIXEL: usize = 50;
+/// gfx_str(x, y, ptr, len, fg, bg) -> 0. Пачка глифов за один вызов.
+pub const SYS_GFX_STR: usize = 51;
+/// Идентификатор текущей задачи: графические клиенты находят по нему свой
+/// слот в таблице окон.
+pub const SYS_GETPID: usize = 52;
+/// Забрать «съеденную» клавиатурой горячую клавишу (Ctrl+C и т.п.).
+pub const SYS_HOTKEY: usize = 53;
+/// Перевод сканкода в Unicode текущей раскладкой (графический терминал).
+pub const SYS_KBTRANSLATE: usize = 54;
+/// Команды ядерного шелла для графического терминала:
+///   rdi = 0 — выполнить строку (rsi = C-строка), вывод идёт в VGA-тень;
+///   rdi = 1 — получить приглашение (rdx = буфер, rcx = размер);
+///   rdi = 2 — получить приглашение с цветами: пары (символ, атрибут VGA).
+pub const SYS_SHELL: usize = 55;
+/// reap(pid) -> 0 / -1. Освобождает слот завершившейся задачи.
+pub const SYS_REAP: usize = 56;
 
 global_asm!(
     ".global int80_entry",
@@ -169,6 +248,175 @@ fn user_ptr_ok(p: u64) -> bool {
     p >= 0x5000 && p < crate::memory::PHYS_MEM_OFFSET
 }
 
+/// Проверяет не только начало, но и конец user-буфера: списки дисков и
+/// программ ядро пишет в память программы целиком.
+fn user_range_ok(p: u64, len: usize) -> bool {
+    p >= 0x5000
+        && (p as usize)
+            .checked_add(len)
+            .map_or(false, |end| end as u64 <= crate::memory::PHYS_MEM_OFFSET)
+}
+
+/// Раскладка одной записи disk_list. Совпадает с vin_disk в
+/// programs/installer/main.c: индекс цели, МиБ, флаг live, имя, модель.
+/// Для live-диска index = NO_TARGET: установить систему на него нельзя.
+const USER_DISK_SIZE: usize = 68;
+const NO_TARGET: u32 = u32::MAX;
+
+/// Все диски, пригодные как цель установки: всё, кроме live-диска.
+/// Порядок обязан совпадать с нумерацией index в disk_list.
+fn install_disks() -> alloc::vec::Vec<crate::blockdev::DeviceInfo> {
+    let active = crate::blockdev::active();
+    crate::blockdev::scan()
+        .into_iter()
+        .filter(|d| d.id != active)
+        .collect()
+}
+
+unsafe fn fill_user_disk(
+    dst: *mut u8,
+    index: u32,
+    sectors: u64,
+    live: bool,
+    name: &str,
+    model: &str,
+) {
+    for i in 0..USER_DISK_SIZE {
+        dst.add(i).write_volatile(0);
+    }
+    (dst as *mut u32).write_volatile(index);
+    (dst.add(4) as *mut u32).write_volatile((sectors / 2048) as u32);
+    (dst.add(8) as *mut u32).write_volatile(live as u32);
+    let name = name.as_bytes();
+    let n = name.len().min(15);
+    core::ptr::copy_nonoverlapping(name.as_ptr(), dst.add(12), n);
+    let model = model.as_bytes();
+    let m = model.len().min(39);
+    core::ptr::copy_nonoverlapping(model.as_ptr(), dst.add(28), m);
+}
+
+/// disk_list: отдаёт установщику ВСЕ диски, включая live (он помечен
+/// флагом live и не выбирается). Раньше live-диск просто выпадал из списка,
+/// и на машине с одним диском установщик показывал пустоту без объяснений.
+extern "C" fn sys_disk_list(regs: *mut u64) {
+    let buf = unsafe { *regs.add(10) };
+    let max = (unsafe { *regs.add(11) }).min(32) as usize;
+    if max == 0 || !user_range_ok(buf, max * USER_DISK_SIZE) {
+        set_result(regs, -1i64 as u64);
+        return;
+    }
+    let active = crate::blockdev::active();
+    let disks = crate::blockdev::scan();
+    let n = disks.len().min(max);
+    let mut target_index = 0u32;
+    for (i, d) in disks.iter().take(n).enumerate() {
+        let live = d.id == active;
+        let index = if live {
+            NO_TARGET
+        } else {
+            let idx = target_index;
+            target_index += 1;
+            idx
+        };
+        unsafe {
+            fill_user_disk(
+                (buf as *mut u8).add(i * USER_DISK_SIZE),
+                index,
+                d.sectors,
+                live,
+                &d.name(),
+                &d.describe(),
+            );
+        }
+    }
+    set_result(regs, n as u64);
+}
+
+/// bin_list: имена файлов /bin через '\n' — основа меню «что ставить».
+extern "C" fn sys_bin_list(regs: *mut u64) {
+    let buf = unsafe { *regs.add(10) };
+    let max = (unsafe { *regs.add(11) }).min(4096) as usize;
+    if max == 0 || !user_range_ok(buf, max) {
+        set_result(regs, -1i64 as u64);
+        return;
+    }
+    let list = crate::scheduler::with_vfs(|vfs| {
+        let mut names: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+        if let Some(entries) = vfs.ls("/bin") {
+            for (name, kind, _) in entries {
+                if kind == crate::vfs::EntryType::File {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        let mut out = alloc::string::String::new();
+        for n in &names {
+            out.push_str(n);
+            out.push('\n');
+        }
+        out
+    });
+    let bytes = list.as_bytes();
+    let n = bytes.len().min(max);
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+    }
+    set_result(regs, n as u64);
+}
+
+/// install: привилегированная часть установщика. Всё, что требует доступа к
+/// сырым секторам и vitafs, остаётся в ядре; интерфейс — в /bin/installer.
+extern "C" fn sys_install(regs: *mut u64) {
+    if crate::user::current_uid() != crate::user::ROOT_UID {
+        set_result(regs, -1i64 as u64);
+        return;
+    }
+    let index = unsafe { *regs.add(10) } as usize;
+    // rcx — четвёртый аргумент SysV; int80_entry сохраняет его в слоте 13.
+    let (Some(drop_list), Some(name), Some(password)) = (
+        read_user_str(unsafe { *regs.add(11) }, 4096),
+        read_user_str(unsafe { *regs.add(12) }, 64),
+        read_user_str(unsafe { *regs.add(13) }, 128),
+    ) else {
+        set_result(regs, -2i64 as u64);
+        return;
+    };
+    if !crate::linein::valid_user_name(&name) || !crate::user::password_acceptable(&password) {
+        set_result(regs, -3i64 as u64);
+        return;
+    }
+    let disks = install_disks();
+    let Some(target) = disks.get(index) else {
+        set_result(regs, -4i64 as u64);
+        return;
+    };
+    let drop: alloc::vec::Vec<alloc::string::String> = drop_list
+        .split('\n')
+        .map(|s| s.trim_end_matches('\r'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    crate::vga::serial_write_atomic("[I] sys_install: target=");
+    for &c in target.name().as_bytes() {
+        crate::vga::serial_putchar(c);
+    }
+    crate::vga::serial_write_atomic("\n");
+
+    let result = crate::scheduler::with_vfs(|vfs| {
+        crate::install::install_to(target.id, &drop, &name, &password, vfs)
+    });
+    match result {
+        Ok(()) => set_result(regs, 0),
+        Err(e) => {
+            crate::vga::serial_write_atomic("[I] sys_install failed: ");
+            crate::vga::serial_write_atomic(e);
+            crate::vga::serial_write_atomic("\n");
+            set_result(regs, -5i64 as u64);
+        }
+    }
+}
+
 extern "C" fn sys_vfs_write(regs: *mut u64) {
     let path = unsafe { *regs.add(10) };
     let data = unsafe { *regs.add(11) };
@@ -193,6 +441,33 @@ extern "C" fn sys_vfs_write(regs: *mut u64) {
     };
     let data = unsafe { core::slice::from_raw_parts(data as *const u8, len) };
     let ok = crate::scheduler::with_vfs(|vfs| vfs.write_file(path, data).is_ok());
+    set_result(regs, if ok { 0 } else { -1i64 } as u64);
+}
+
+extern "C" fn sys_vfs_append(regs: *mut u64) {
+    let path = unsafe { *regs.add(10) };
+    let data = unsafe { *regs.add(11) };
+    if !user_ptr_ok(path) || !user_ptr_ok(data) {
+        set_result(regs, -1i64 as u64);
+        return;
+    }
+    let len = (unsafe { *regs.add(12) }).min(65536) as usize;
+    let path = unsafe { core::slice::from_raw_parts(path as *const u8, 4096) };
+    let path = match path.iter().position(|&b| b == 0) {
+        Some(n) => match core::str::from_utf8(&path[..n]) {
+            Ok(s) => s,
+            Err(_) => {
+                set_result(regs, -2i64 as u64);
+                return;
+            }
+        },
+        None => {
+            set_result(regs, -2i64 as u64);
+            return;
+        }
+    };
+    let data = unsafe { core::slice::from_raw_parts(data as *const u8, len) };
+    let ok = crate::scheduler::with_vfs(|vfs| vfs.append(path, data).is_ok());
     set_result(regs, if ok { 0 } else { -1i64 } as u64);
 }
 
@@ -270,6 +545,23 @@ extern "C" fn sys_auth(regs: *mut u64) {
     }
 }
 
+/// login: проверка пары имя/пароль для /bin/login. Возвращает uid при успехе
+/// и запоминает учётную запись для перехода сеанса в `login::login`.
+extern "C" fn sys_login(regs: *mut u64) {
+    if crate::user::current_uid() != crate::user::ROOT_UID {
+        set_result(regs, -1i64 as u64);
+        return;
+    }
+    let (Some(name), Some(pass)) = (
+        read_user_str(unsafe { *regs.add(10) }, 64),
+        read_user_str(unsafe { *regs.add(11) }, 128),
+    ) else {
+        set_result(regs, -2i64 as u64);
+        return;
+    };
+    set_result(regs, crate::login::attempt(&name, &pass) as u64);
+}
+
 /// useradd/userdel: правка учётных записей, доступна только root.
 extern "C" fn sys_useradd(regs: *mut u64) {
     if crate::user::current_uid() != crate::user::ROOT_UID {
@@ -316,7 +608,7 @@ extern "C" fn sys_userdel(regs: *mut u64) {
 }
 
 /// exec(path, argc, argv): запускает программу от текущего uid вызывающего.
-/// Нужен `sudo`: подняв права себе, он запускает команду уже с uid 0.
+/// Нужен `sudouser`: подняв права себе, он запускает команду уже с uid 0.
 extern "C" fn sys_exec(regs: *mut u64) {
     let path_ptr = unsafe { *regs.add(10) };
     let argc = (unsafe { *regs.add(11) }) as usize;
@@ -362,17 +654,239 @@ extern "C" fn sys_exec(regs: *mut u64) {
         set_result(regs, -1i64 as u64); // нет такой программы
         return;
     };
+
+    // Те же два протокола общей памяти, что и в exec::run_program: без них
+    // `vita` из графического терминала не открыл бы файл, а `help` показала
+    // бы пустой список программ.
+    if name == "vita" {
+        let filename = argv.get(1).map(|s| s.as_str()).unwrap_or("untitled");
+        let file_data = crate::scheduler::with_vfs(|vfs| {
+            vfs.cat(filename).map(|d| d.to_vec()).unwrap_or_default()
+        });
+        let len = cmp::min(file_data.len(), 4096);
+        unsafe {
+            core::ptr::write_volatile(0x6000 as *mut u32, 0);
+            core::ptr::write_volatile(0x6004 as *mut u32, len as u32);
+            core::ptr::write_volatile(0x6008 as *mut u32, 4096);
+            let fn_bytes = filename.as_bytes();
+            for i in 0..cmp::min(fn_bytes.len(), 128) {
+                core::ptr::write_volatile((0x600C + i) as *mut u8, fn_bytes[i]);
+            }
+            if fn_bytes.len() < 128 {
+                core::ptr::write_volatile((0x600C + fn_bytes.len()) as *mut u8, 0);
+            }
+            core::ptr::copy_nonoverlapping(file_data.as_ptr(), 0x608C as *mut u8, len);
+        }
+    }
+    if name == "help" {
+        let mut names: alloc::vec::Vec<alloc::string::String> = crate::scheduler::with_vfs(|vfs| {
+            let mut v: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+            if let Some(entries) = vfs.ls("/bin") {
+                for (prog_name, entry_type, _) in entries {
+                    if entry_type == crate::vfs::EntryType::File {
+                        v.push(prog_name);
+                    }
+                }
+            }
+            v
+        });
+        names.sort();
+        let mut list: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        for n in &names {
+            list.extend_from_slice(n.as_bytes());
+            list.push(b'\n');
+        }
+        list.push(0);
+        let len = cmp::min(list.len(), 4095);
+        unsafe {
+            core::ptr::copy_nonoverlapping(list.as_ptr(), 0x608C as *mut u8, len);
+            core::ptr::write_volatile((0x608C + len) as *mut u8, 0);
+        }
+    }
+
     crate::progabi::install();
     let refs: alloc::vec::Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
     let uid = crate::user::current_uid();
     match crate::exec::launch_user(&name, &data, &refs, 0, uid) {
         Some(pid) => {
             // Ребёнок становится передним планом стола: Ctrl+C должен
-            // доставать команду, а не ждущий sudo.
+            // доставать команду, а не ждущий sudouser.
             crate::desk::set_fg(pid);
             set_result(regs, pid as u64);
         }
         None => set_result(regs, -1i64 as u64),
+    }
+}
+
+/// Одна запись proc_list. Раскладка — `struct vu_proc` в
+/// programs/common/vitauser.h: pid, state, flags, uid, ticks, name[40].
+const USER_PROC_SIZE: usize = 64;
+/// Системные счётчики для /bin/top — `struct vu_sysinfo`.
+const USER_SYSINFO_SIZE: usize = 64;
+
+fn proc_state_id(state: &str) -> u32 {
+    match state {
+        "running" => 1,
+        "blocked" => 2,
+        "finished" => 3,
+        _ => 0, // ready
+    }
+}
+
+unsafe fn fill_user_proc(
+    dst: *mut u8,
+    pid: usize,
+    name: &[u8; 32],
+    state: &str,
+    suspended: bool,
+    uid: u16,
+    ticks: u64,
+    current: bool,
+) {
+    for i in 0..USER_PROC_SIZE {
+        dst.add(i).write_volatile(0);
+    }
+    (dst as *mut u32).write_volatile(pid as u32);
+    (dst.add(4) as *mut u32).write_volatile(proc_state_id(state));
+    let mut flags = 0u32;
+    if current {
+        flags |= 1;
+    }
+    if suspended {
+        flags |= 2;
+    }
+    (dst.add(8) as *mut u32).write_volatile(flags);
+    (dst.add(12) as *mut u32).write_volatile(uid as u32);
+    (dst.add(16) as *mut u64).write_volatile(ticks);
+    let n = name.iter().position(|&b| b == 0).unwrap_or(32).min(39);
+    core::ptr::copy_nonoverlapping(name.as_ptr(), dst.add(24), n);
+}
+
+extern "C" fn sys_proc_list(regs: *mut u64) {
+    let buf = unsafe { *regs.add(10) };
+    let max = (unsafe { *regs.add(11) }).min(64) as usize;
+    if max == 0 || !user_range_ok(buf, max * USER_PROC_SIZE) {
+        set_result(regs, -1i64 as u64);
+        return;
+    }
+    let mut procs = alloc::vec::Vec::new();
+    crate::scheduler::list(&mut procs);
+    let n = procs.len().min(max);
+    let cur = crate::scheduler::current_pid();
+    for (i, p) in procs.iter().take(n).enumerate() {
+        unsafe {
+            fill_user_proc(
+                (buf as *mut u8).add(i * USER_PROC_SIZE),
+                p.pid,
+                &p.name,
+                p.state,
+                p.suspended,
+                p.uid,
+                p.ticks,
+                p.pid == cur,
+            );
+        }
+    }
+    set_result(regs, n as u64);
+}
+
+extern "C" fn sys_kill(regs: *mut u64) {
+    let pid = unsafe { *regs.add(10) } as usize;
+    let caller = crate::user::current_uid();
+    let cur = crate::scheduler::current_pid();
+    let r = if pid == 0 || pid == cur {
+        -1i64
+    } else {
+        match crate::scheduler::task_uid(pid) {
+            None => -1i64,
+            Some(owner) if caller == crate::user::ROOT_UID || owner == caller => {
+                if crate::scheduler::kill(pid) {
+                    0
+                } else {
+                    -1
+                }
+            }
+            Some(_) => -3i64,
+        }
+    };
+    set_result(regs, r as u64);
+}
+
+extern "C" fn sys_sysinfo(regs: *mut u64) {
+    let buf = unsafe { *regs.add(10) };
+    let max = (unsafe { *regs.add(11) }).min(USER_SYSINFO_SIZE as u64) as usize;
+    if max < USER_SYSINFO_SIZE || !user_range_ok(buf, USER_SYSINFO_SIZE) {
+        set_result(regs, -1i64 as u64);
+        return;
+    }
+    let dst = buf as *mut u8;
+    unsafe {
+        for i in 0..USER_SYSINFO_SIZE {
+            dst.add(i).write_volatile(0);
+        }
+        (dst as *mut u64).write_volatile(crate::scheduler::ticks());
+        (dst.add(8) as *mut u64).write_volatile(crate::ralloc::allocated_bytes() as u64);
+        (dst.add(16) as *mut u64).write_volatile(crate::ralloc::heap_bytes() as u64);
+        (dst.add(24) as *mut u64).write_volatile(crate::ralloc::peak_bytes() as u64);
+        (dst.add(32) as *mut u32).write_volatile(crate::scheduler::task_count() as u32);
+        (dst.add(36) as *mut u32).write_volatile(crate::scheduler::ready_count() as u32);
+        (dst.add(40) as *mut u32).write_volatile(crate::sysinfo::total_kb());
+        let used = crate::memory::ALLOCATED_FRAMES
+            .load(core::sync::atomic::Ordering::SeqCst)
+            .saturating_mul(4);
+        (dst.add(44) as *mut u32).write_volatile(used as u32);
+        (dst.add(48) as *mut u32).write_volatile(crate::scheduler::current_pid() as u32);
+    }
+    set_result(regs, 0);
+}
+
+/// Обслуживает графический терминал: выполняет команды настоящего шелла и
+/// отдаёт готовое приглашение. Вывод команд идёт в VGA-тень, откуда term
+/// забирает его и рисует в своём окне — так графический терминал работает
+/// ровно с тем же набором команд, что и обычный текстовый.
+extern "C" fn sys_shell(regs: *mut u64) {
+    let op = unsafe { *regs.add(10) } as u32;
+    let a = unsafe { *regs.add(11) };
+    let buf = unsafe { *regs.add(12) };
+    let max = (unsafe { *regs.add(13) }).min(4096) as usize;
+    match op {
+        0 => {
+            let Some(cmd) = read_user_str(a, 512) else {
+                set_result(regs, -2i64 as u64);
+                return;
+            };
+            let mut writer = crate::vga::Writer::new();
+            writer.clear_screen();
+            crate::shell::exec_line(&cmd, &mut writer);
+            set_result(regs, 0);
+        }
+        1 => {
+            if max == 0 || !user_range_ok(buf, max) {
+                set_result(regs, -1i64 as u64);
+                return;
+            }
+            let prompt = crate::shell::prompt_text();
+            let bytes = prompt.as_bytes();
+            let n = bytes.len().min(max.saturating_sub(1));
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+                (buf as *mut u8).add(n).write_volatile(0);
+            }
+            set_result(regs, n as u64);
+        }
+        2 => {
+            if max == 0 || !user_range_ok(buf, max) {
+                set_result(regs, -1i64 as u64);
+                return;
+            }
+            let mut pairs = [0u8; 512];
+            let n = crate::shell::prompt_into(&mut pairs).min(max);
+            unsafe {
+                core::ptr::copy_nonoverlapping(pairs.as_ptr(), buf as *mut u8, n);
+            }
+            set_result(regs, n as u64);
+        }
+        _ => set_result(regs, -1i64 as u64),
     }
 }
 
@@ -397,20 +911,44 @@ pub extern "C" fn syscall_dispatch(regs: *mut u64) -> usize {
             // Блокируем задачу до следующего тика и уходим с ротации (return 1).
             // hlt() (IF=1) подстраховывает случай, когда других Ready-задач нет
             // и планировщик вернул бы нас сразу же (задачи не должны жечь CPU).
+            // Если Ready-задачи есть — ждём прерывания не нужен: переключение
+            // происходит сразу, иначе каждый сон стоил бы доли тика простоя.
             crate::scheduler::block_until_tick(crate::scheduler::ticks() + 1);
-            crate::halt::hlt();
+            if !crate::scheduler::others_ready() {
+                crate::halt::hlt();
+            }
             set_result(regs, 0);
             1
         }
         SYS_SLEEP => {
             let target = unsafe { *regs.add(10) };
             crate::scheduler::block_until_tick(target);
-            crate::halt::hlt();
+            // Как и в SYS_HLT: hlt только когда больше некому работать,
+            // иначе спящая задача держала бы CPU до тика таймера.
+            if !crate::scheduler::others_ready() {
+                crate::halt::hlt();
+            }
             set_result(regs, 0);
             1
         }
         SYS_VFS_WRITE => {
             sys_vfs_write(regs);
+            0
+        }
+        SYS_VFS_APPEND => {
+            sys_vfs_append(regs);
+            0
+        }
+        SYS_PROC_LIST => {
+            sys_proc_list(regs);
+            0
+        }
+        SYS_KILL => {
+            sys_kill(regs);
+            0
+        }
+        SYS_SYSINFO => {
+            sys_sysinfo(regs);
             0
         }
         SYS_VFS_READ => {
@@ -573,6 +1111,29 @@ pub extern "C" fn syscall_dispatch(regs: *mut u64) -> usize {
             }
             0
         }
+        SYS_DISK_LIST => {
+            sys_disk_list(regs);
+            0
+        }
+        SYS_BIN_LIST => {
+            sys_bin_list(regs);
+            0
+        }
+        SYS_INSTALL => {
+            sys_install(regs);
+            0
+        }
+        SYS_REBOOT => {
+            if crate::user::current_uid() == crate::user::ROOT_UID {
+                crate::power::reboot(&mut crate::vga::Writer::new());
+            }
+            set_result(regs, -1i64 as u64);
+            0
+        }
+        SYS_LOGIN => {
+            sys_login(regs);
+            0
+        }
         SYS_AUTH => {
             sys_auth(regs);
             0
@@ -613,10 +1174,28 @@ pub extern "C" fn syscall_dispatch(regs: *mut u64) -> usize {
         SYS_WAIT => {
             let pid = unsafe { *regs.add(10) } as usize;
             crate::scheduler::wait_for(pid);
+            let code = crate::scheduler::exit_code_of(pid).unwrap_or(-1);
+            if pid != crate::scheduler::current_pid() {
+                crate::scheduler::reap(pid);
+            }
             crate::desk::clear_fg();
-            set_result(regs, 0);
+            set_result(regs, code as i64 as u64);
             // Ждали внутри вызова: задача уходит в Blocked, asm переключится.
             1
+        }
+        SYS_REAP => {
+            let pid = unsafe { *regs.add(10) } as usize;
+            let r = if pid == crate::scheduler::current_pid()
+                || crate::scheduler::task_state(pid) != Some(crate::scheduler::TaskState::Finished)
+            {
+                -1i64
+            } else if crate::scheduler::reap(pid) {
+                0
+            } else {
+                -1
+            };
+            set_result(regs, r as u64);
+            0
         }
         SYS_IOPERM => {
             let r = if crate::user::current_uid() != crate::user::ROOT_UID {
@@ -636,6 +1215,102 @@ pub extern "C" fn syscall_dispatch(regs: *mut u64) -> usize {
                 }
             };
             set_result(regs, r);
+            0
+        }
+        SYS_GFX_INFO => {
+            let ptr = unsafe { *regs.add(10) };
+            if !user_range_ok(ptr, 16) {
+                set_result(regs, -1i64 as u64);
+            } else {
+                let (w, h, bpp, active) = crate::gfx::info();
+                unsafe {
+                    let p = ptr as *mut u32;
+                    p.add(0).write_volatile(w);
+                    p.add(1).write_volatile(h);
+                    p.add(2).write_volatile(bpp);
+                    p.add(3).write_volatile(active);
+                }
+                set_result(regs, w as u64);
+            }
+            0
+        }
+        SYS_GFX_ENABLE => {
+            set_result(regs, crate::gfx::enable() as u64);
+            0
+        }
+        SYS_GFX_DISABLE => {
+            set_result(regs, crate::gfx::disable() as u64);
+            0
+        }
+        SYS_GFX_CLEAR => {
+            crate::gfx::clear(unsafe { *regs.add(10) } as u32);
+            set_result(regs, 0);
+            0
+        }
+        SYS_GFX_RECT => {
+            crate::gfx::rect(
+                unsafe { *regs.add(10) } as u32, // rdi: x
+                unsafe { *regs.add(11) } as u32, // rsi: y
+                unsafe { *regs.add(12) } as u32, // rdx: w
+                unsafe { *regs.add(13) } as u32, // rcx: h
+                unsafe { *regs.add(7) } as u32,  // r8: color (5-й аргумент)
+            );
+            set_result(regs, 0);
+            0
+        }
+        SYS_GFX_TEXT => {
+            crate::gfx::text(
+                unsafe { *regs.add(10) } as u32, // rdi: x
+                unsafe { *regs.add(11) } as u32, // rsi: y
+                unsafe { *regs.add(12) } as u8,  // rdx: символ
+                unsafe { *regs.add(13) } as u32, // rcx: fg
+                unsafe { *regs.add(7) } as u32,  // r8: bg (5-й аргумент)
+            );
+            set_result(regs, 0);
+            0
+        }
+        SYS_GFX_PIXEL => {
+            crate::gfx::pixel(
+                unsafe { *regs.add(10) } as u32,
+                unsafe { *regs.add(11) } as u32,
+                unsafe { *regs.add(12) } as u32,
+            );
+            set_result(regs, 0);
+            0
+        }
+        SYS_GFX_STR => {
+            let x = unsafe { *regs.add(10) } as u32;
+            let y = unsafe { *regs.add(11) } as u32;
+            let ptr = unsafe { *regs.add(12) };
+            let len = (unsafe { *regs.add(13) }).min(4096) as usize;
+            let fg = unsafe { *regs.add(7) } as u32; // r8
+            let bg = unsafe { *regs.add(6) } as u32; // r9
+            if !user_range_ok(ptr, len) {
+                set_result(regs, -1i64 as u64);
+            } else {
+                let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+                crate::gfx::str(x, y, bytes, fg, bg);
+                set_result(regs, 0);
+            }
+            0
+        }
+        SYS_GETPID => {
+            set_result(regs, crate::scheduler::current_pid() as u64);
+            0
+        }
+        SYS_HOTKEY => {
+            let kind = unsafe { *regs.add(10) } as u8;
+            let hit = crate::keyboard::take_hotkey(kind);
+            set_result(regs, hit as u64);
+            0
+        }
+        SYS_KBTRANSLATE => {
+            let sc = unsafe { *regs.add(10) } as u8;
+            set_result(regs, crate::keyboard::translate_scancode(sc) as u64);
+            0
+        }
+        SYS_SHELL => {
+            sys_shell(regs);
             0
         }
         SYS_EXIT => {

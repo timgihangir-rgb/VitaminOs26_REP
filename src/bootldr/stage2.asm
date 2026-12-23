@@ -17,12 +17,12 @@
 ;   7. прыгает во _start ядра с EAX = magic, EBX = указатель на инфо.
 ;
 ; Ограничение: перечисление режимов идёт через INT 10h, то есть через то, что
-; отдаёт BIOS. На машине с Award/AMI/Phoenix это полный список VBE-режимов и
-; выбор даёт нативное разрешение. У SeaBIOS (в QEMU) собственная реализация
-; VBE отдаёт один негодный режим, и stage2 остаётся в текстовом режиме -
-; там сработает тот же путь, что у GRUB, только разбирать ROM придётся
-; собственным кодом загрузчика. На live/installer ISO с этим всё в порядке:
-; их загружает GRUB.
+; отдаёт BIOS. Режим выбирается из списка VBE (VideoModePtr в VbeInfo), а не
+; по индексу; EDID при этом не читается, поэтому разрешение ограничено
+; 1280x1024 - см. VBE_MAX_WIDTH/VBE_MAX_HEIGHT в layout.inc. Если графический
+; режим включить не удалось, stage2 возвращает текстовый 80x25, а ядро поверх
+; него включает 80x30. На live/installer ISO всё это не нужно: их грузит GRUB
+; и сам передаёт кадр.
 ;
 ; Чтение диска идёт через INT 13h, а он существует только в реальном
 ; режиме. Поэтому disk_to_phys, работая из pmode, зовёт bios_read - тот
@@ -199,16 +199,30 @@ ser_str:
 ; есть). Ядро получает адрес кадра в multiboot2-теге 8 и само центрирует и
 ; масштабирует сетку 80x30.
 ;
-; Если VBE нет, ни один режим не подошёл или включение не удалось - остаётся
-; текстовый режим, тег 8 не пишется, и ядро работает как раньше (см. fb::probe).
+; Список режимов VBE 2.0 - это массив 16-битных номеров до терминатора 0xFFFF,
+; на который указывает far-указатель VBE_INFO+0x0E. Копируем его в VBE_LIST и
+; перебираем уже по плоским смещениям: ES на время INT 10h должен указывать на
+; буфер VbeModeInfo, поэтому читать список через ES нельзя.
+;
+; Если VBE нет, ни один режим не подошёл или включение не удалось - выставляем
+; обычный текстовый 80x25 (INT 10h AX=0003) и тег 8 не пишем: ядро само
+; переведёт CRTC в 80x30 (см. fb::probe и vga::set_80x30).
+;
+; Режим 0003 при неудаче обязателен: BIOS мог уже переключиться на 40x25 в
+; ответ на 4F02, а ядро меняет только вертикальные регистры. Итог - 40 знакомест
+; с удвоенной шириной символа на экране 640x480.
 ;
 ; Поля VbeModeInfo берём по раскладке VBE 2.0 (таблица Mode Information
-; Structure): PhysBasePtr = +0x20, BytesPerScanLine = +0x02, XResolution = +0x04,
-; YResolution = +0x06, BitsPerPixel = +0x14, маски цветов +0x16..+0x1B.
+; Structure; она же в VBE 3.0): BytesPerScanLine = +0x10, XResolution = +0x12,
+; YResolution = +0x14, BitsPerPixel = +0x19, PhysBasePtr = +0x28, маски цветов
+; +0x1F..+0x24. Это НЕ раскладка multiboot2-тега 8: у тега своя, и путать их
+; нельзя - иначе разрешение читается из атрибутов окна, а кадр из масок.
 ; ---------------------------------------------------------------------------
 setup_vbe:
     mov word [VBE_OK], 0
     mov word [VBE_BEST_MODE], 0xFFFF
+    mov dword [VBE_BEST_PIX], 0
+    mov byte [VBE_BEST_BPP], 0
     ; BIOS мог не заполнить структуру (режим не найден, VBE нет) - тогда мы
     ; читали бы прошлый мусор и выбрали бы несуществующий режим.
     call vbe_clear
@@ -224,30 +238,61 @@ setup_vbe:
     mov ax, [VBE_RET]
     call ser_hex                         ; VBE отвечает AX=004Fh, печатаем AL
     cmp ax, 0x004F
-    jne .no
+    jne .text
     cmp word [VBE_INFO + 0], 0x4556      ; 'VE' - младшие байты "VESA"
-    jne .no
+    jne .text
     cmp word [VBE_INFO + 2], 0x4153      ; 'SA' - старшие байты
-    jne .no
+    jne .text
 
-    movzx eax, word [VBE_INFO + 10]       ; NumberOfModes
-    test ax, ax
-    jz .no
-    mov [VBE_MODE_CNT], ax
-    mov word [VBE_IDX], 0
+    ; --- Копия списка режимов в VBE_LIST ---
+    mov si, [VBE_INFO + 0x0E]             ; смещение списка
+    mov ax, [VBE_INFO + 0x10]             ; сегмент списка
+    mov dx, si
+    or dx, ax
+    jz .text                              ; пустой указатель - перебирать нечего
+    push ds
+    mov ds, ax
+    mov di, VBE_LIST
+    xor bp, bp
+    mov cx, VBE_LIST_MAX - 1
+.copy_modes:
+    lodsw
+    stosw
+    cmp ax, 0xFFFF
+    je .copy_done
+    inc bp
+    loop .copy_modes
+    mov word [di], 0xFFFF                 ; список длиннее буфера - обрезаем
+.copy_done:
+    mov [VBE_MODE_CNT], bp
+    pop ds
+
     mov si, msg_modes
     call ser_str
-    mov al, al
+    mov ax, [VBE_MODE_CNT]
     call ser_hex                         ; сколько режимов перечислил BIOS
 
+    ; --- Перебор скопированного списка ---
+    mov si, VBE_LIST
 .loop:
-    mov cx, [VBE_IDX]                     ; номер режима
+    lodsw
+    cmp ax, 0xFFFF
+    je .enum_done
+    ; Номера ниже 0x100 - унаследованные режимы BIOS (текст и CGA/EGA).
+    ; В списке VBE они тоже встречаются, но линейного кадра у них нет, а
+    ; поле атрибутов SeaBIOS заполняет так, что без этого фильтра режим 01h
+    ; проходит проверку и выбирается как «лучший».
+    cmp ax, 0x0100
+    jb .loop
+    mov cx, ax
+    mov [VBE_IDX], cx                     ; номер режима: INT 10h меняет CX
+    push si
     mov ax, 0x4F01                        ; VBE сведения о режиме
     mov di, VBE_MODES
     int 0x10
-    mov [VBE_RET], ax
+    pop si
     cmp ax, 0x004F                        ; BIOS не знает такой режим
-    jne .skip
+    jne .loop
 
     ; ModeAttributes: бит 4 - графический, бит 7 - есть линейный кадр,
     ; бит 16 - цветной. Без линейного кадра кадровый буфер нам не отдать.
@@ -255,57 +300,76 @@ setup_vbe:
     ; читаем поле целиком в 32-битный регистр.
     mov eax, [VBE_MODES + 0]
     test eax, 0x00010090
-    jz .skip
+    jz .loop
 
-    mov al, [VBE_MODES + 0x14]            ; BitsPerPixel
+    mov al, [VBE_MODES + 0x19]            ; BitsPerPixel
     cmp al, 16
-    jb .skip                              ; 8 бит - текст поверх рисовать нечем
+    jb .loop                              ; 8 бит - текст поверх рисовать нечем
     movzx ebx, al
 
     ; Площадь: XResolution * YResolution. Сравниваем только младшие 32 бита,
-    ; для мониторов это всегда достаточно.
-    movzx eax, word [VBE_MODES + 0x04]
+    ; для мониторов этого всегда достаточно.
+    ;
+    ; Потолок 1280x1024: EDID загрузчик не читает, а список BIOS перечисляет
+    ; режимы карты, а не монитора. Без потолка в QEMU выбирается 3840x2160,
+    ; а на железе может достаться режим, которого монитор не умеет.
+    movzx eax, word [VBE_MODES + 0x12]
+    cmp ax, VBE_MAX_WIDTH
+    ja .loop
     movzx ecx, eax
-    movzx eax, word [VBE_MODES + 0x06]
+    movzx eax, word [VBE_MODES + 0x14]
+    cmp ax, VBE_MAX_HEIGHT
+    ja .loop
     imul ecx, eax
 
     cmp ecx, [VBE_BEST_PIX]
-    jb .skip
+    jb .loop
     je .tie
     jmp .take
 .tie:
     ; Одинаковое разрешение: предпочитаем более «толстый» пиксель.
     cmp bl, [VBE_BEST_BPP]
-    jbe .skip
+    jbe .loop
 .take:
     mov [VBE_BEST_PIX], ecx
     mov [VBE_BEST_BPP], bl
     mov ax, [VBE_IDX]
     mov [VBE_BEST_MODE], ax
+    jmp .loop
 
-.skip:
-    inc word [VBE_IDX]
-    mov ax, [VBE_MODE_CNT]
-    cmp word [VBE_IDX], ax
-    jne .loop
-
+.enum_done:
     cmp word [VBE_BEST_MODE], 0xFFFF
-    je .no
+    je .text
     mov si, msg_best
     call ser_str
     mov ax, [VBE_BEST_MODE]
     call ser_hex
 
-    ; --- AX=4F02: включить режим с линейным кадром ---
-    ; VBE просит передать структуру, полученную от 4F01 для этого же номера
-    ; режима, поэтому перечитываем её (режим мог смениться, буфер затёрт).
+    ; Перечитываем сведения о выбранном режиме: 4F02 просит актуальную
+    ; структуру, а буфер затёрт перебором следующих режимов.
     mov cx, [VBE_BEST_MODE]
     mov ax, 0x4F01
     mov di, VBE_MODES
     int 0x10
     cmp ax, 0x004F
-    jne .no
+    jne .text
 
+    ; Физический адрес кадра обязан быть ненулевым и кратен 4 КиБ: иначе
+    ; структура с адресом врёт. Проверяем ДО 4F02: неудачное включение
+    ; режима оставило бы машину в состоянии, из которого текст уже не
+    ; восстановить одним INT 10h.
+    mov eax, [VBE_MODES + 0x28]
+    mov si, msg_phys
+    call ser_str
+    mov eax, [VBE_MODES + 0x28]
+    call ser_hex                         ; младший байт адреса
+    mov eax, [VBE_MODES + 0x28]
+    test eax, eax
+    jz .text
+    test eax, 0xFFF
+    jnz .text
+
+    ; --- AX=4F02: включить режим с линейным кадром ---
     mov ax, 0x4F02
     mov bx, [VBE_BEST_MODE]
     or bx, 0x4000                         ; бит 14: использовать линейный кадр
@@ -317,23 +381,17 @@ setup_vbe:
     mov ax, [VBE_RET]
     call ser_hex
     cmp ax, 0x004F
-    jne .no
-
-    ; Физический адрес кадра обязан быть ненулевым и кратен 4 КиБ: иначе
-    ; структура с адресом врёт, и лучше остаться в текстовом режиме.
-    mov eax, [VBE_MODES + 0x20]
-    mov si, msg_phys
-    call ser_str
-    mov eax, [VBE_MODES + 0x20]
-    mov al, al
-    call ser_hex
-    test eax, eax
-    jz .no
-    test eax, 0xFFF
-    jnz .no
+    jne .text
 
     mov word [VBE_OK], 1
-.no:
+    ret
+
+.text:
+    ; Любая неудача - стандартный текстовый режим 80x25. Если BIOS успел
+    ; переключиться на другой режим (в QEMU - 40x25 после 4F02), это
+    ; возвращает корректную геометрию для vga::set_80x30.
+    mov ax, 0x0003
+    int 0x10
     ret
 
 ; Обнуляет оба буфера VBE (512 + 256 байт).
@@ -498,30 +556,30 @@ build_fb_tag:
     je .done
     mov dword [edi + 0], 8
     mov dword [edi + 4], 40
-    mov eax, [VBE_MODES + 0x20]            ; PhysBasePtr
+    mov eax, [VBE_MODES + 0x28]           ; PhysBasePtr
     mov [edi + 8], eax
     mov dword [edi + 12], 0               ; старшие 4 байта адреса: 0
-    movzx eax, word [VBE_MODES + 0x02]    ; BytesPerScanLine
+    movzx eax, word [VBE_MODES + 0x10]    ; BytesPerScanLine
     mov [edi + 16], eax
-    movzx eax, word [VBE_MODES + 0x04]    ; XResolution
+    movzx eax, word [VBE_MODES + 0x12]    ; XResolution
     mov [edi + 20], eax
-    movzx eax, word [VBE_MODES + 0x06]    ; YResolution
+    movzx eax, word [VBE_MODES + 0x14]    ; YResolution
     mov [edi + 24], eax
-    mov al, [VBE_MODES + 0x14]            ; BitsPerPixel
+    mov al, [VBE_MODES + 0x19]            ; BitsPerPixel
     mov [edi + 28], al
     mov byte [edi + 29], 1                ; тип кадра: прямой цвет
     mov word [edi + 30], 0                ; зарезервировано
-    mov al, [VBE_MODES + 0x17]            ; RedFieldPosition
+    mov al, [VBE_MODES + 0x20]            ; RedFieldPosition
     mov [edi + 32], al
-    mov al, [VBE_MODES + 0x16]            ; RedMaskSize
+    mov al, [VBE_MODES + 0x1F]            ; RedMaskSize
     mov [edi + 33], al
-    mov al, [VBE_MODES + 0x19]            ; GreenFieldPosition
+    mov al, [VBE_MODES + 0x22]            ; GreenFieldPosition
     mov [edi + 34], al
-    mov al, [VBE_MODES + 0x18]            ; GreenMaskSize
+    mov al, [VBE_MODES + 0x21]            ; GreenMaskSize
     mov [edi + 35], al
-    mov al, [VBE_MODES + 0x1B]            ; BlueFieldPosition
+    mov al, [VBE_MODES + 0x24]            ; BlueFieldPosition
     mov [edi + 36], al
-    mov al, [VBE_MODES + 0x1A]            ; BlueMaskSize
+    mov al, [VBE_MODES + 0x23]            ; BlueMaskSize
     mov [edi + 37], al
     mov word [edi + 38], 0
     add edi, 40

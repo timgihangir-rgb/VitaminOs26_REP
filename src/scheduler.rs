@@ -99,6 +99,9 @@ struct Task {
     /// Меняется только успешным `sys_auth` (см. syscall.rs): поднять права
     /// можно, зная пароль, и никак иначе.
     uid: u16,
+    /// Код возврата, записанный программой в progabi::EXIT_CODE перед выходом.
+    /// Читается до reap (после reap слот уже пуст).
+    exit_code: i32,
     #[allow(dead_code)]
     stack: Box<[u8]>,
 }
@@ -116,7 +119,13 @@ static CURRENT: AtomicUsize = AtomicUsize::new(0);
 #[no_mangle]
 pub static mut CURRENT_SAVE_SLOT: usize = 0;
 
-/// Глобальный счётчик тиков таймера (~100 Гц).
+/// Тиков таймера в секунде. Единица всех длительностей в ядре и в программах
+/// (`abi_ticks`): паузы, таймауты сети, интервалы init и расчёты uptime.
+/// Меняется только здесь и в делителе PIT (interrupts::init_pit) — всё
+/// остальное считает от этой константы.
+pub const TICKS_PER_SEC: u64 = 1000;
+
+/// Глобальный счётчик тиков таймера (TICKS_PER_SEC раз в секунду).
 static TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Корень адресного пространства загрузки (CR3 при старте). В него
@@ -282,6 +291,7 @@ pub fn init() {
             wake_tick: 0,
             suspended: false,
             uid: crate::user::ROOT_UID,
+            exit_code: 0,
             stack,
         });
         CURRENT.store(0, Ordering::SeqCst);
@@ -333,8 +343,23 @@ pub fn set_current_uid(uid: u16) {
     });
 }
 
+/// Меняет uid уже созданной задачи. Нужен рабочим столам: их шеллы
+/// спавнятся после входа и должны работать от того же пользователя, что и
+/// основной, а не от root.
+pub fn set_uid(pid: usize, uid: u16) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        match TASKS.get_mut(pid).and_then(|t| t.as_mut()) {
+            Some(t) => {
+                t.uid = uid;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
 /// Ждёт завершения задачи pid без опроса горячих клавиш: вызывается из
-/// системного вызова, где Ctrl+C должен доставать того, кто ждёт (сам sudo),
+/// системного вызова, где Ctrl+C должен доставать того, кто ждёт (сам sudouser),
 /// а не запущенного им ребёнка.
 pub fn wait_for(pid: usize) {
     loop {
@@ -497,6 +522,7 @@ fn spawn_inner(name: &str, entry: Box<dyn FnOnce()>, suspended: bool) -> Option<
         wake_tick: 0,
         suspended,
         uid: crate::user::ROOT_UID,
+        exit_code: 0,
         stack,
     };
 
@@ -600,6 +626,7 @@ fn spawn_user_inner(
         wake_tick: 0,
         suspended: false,
         uid,
+        exit_code: 0,
         stack,
     };
 
@@ -679,14 +706,16 @@ fn kill_inner(pid: usize) -> bool {
 
 /// Забирает завершившуюся задачу у планировщика: освобождает kernel-стек и
 /// адресное пространство. Вызывается шеллом после `wait_for`.
-pub fn reap(pid: usize) {
+/// Возвращает true, если слот задача действительно занимала.
+pub fn reap(pid: usize) -> bool {
     crate::net::close_sockets_of(pid);
     SCHED_FROZEN.fetch_add(1, Ordering::SeqCst);
-    reap_inner(pid);
+    let r = reap_inner(pid);
     SCHED_FROZEN.fetch_sub(1, Ordering::SeqCst);
+    r
 }
 
-fn reap_inner(pid: usize) {
+fn reap_inner(pid: usize) -> bool {
     let removed = x86_64::instructions::interrupts::without_interrupts(|| unsafe {
         if pid == 0 || pid >= MAX_TASKS {
             return None;
@@ -701,11 +730,42 @@ fn reap_inner(pid: usize) {
         }
         TASKS[pid].take()
     });
+    let existed = removed.is_some();
     if let Some(mut t) = removed {
         if let Some(mut space) = t.space.take() {
             crate::paging::destroy_address_space(&mut space);
         }
     }
+    existed
+}
+
+/// Код возврата завершившейся задачи. None — слот уже освобождён (reap/kill).
+pub fn exit_code_of(pid: usize) -> Option<i32> {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        TASKS.get(pid)
+            .and_then(|t| t.as_ref())
+            .filter(|t| t.state == TaskState::Finished)
+            .map(|t| t.exit_code)
+    })
+}
+
+/// Сохраняет код возврата текущей задачи перед пометкой Finished.
+pub fn set_current_exit_code(code: i32) {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let cur = CURRENT.load(Ordering::SeqCst);
+        if let Some(t) = TASKS.get_mut(cur).and_then(|t| t.as_mut()) {
+            t.exit_code = code;
+        }
+    });
+}
+
+/// Жива ли задача (не Finished и слот не освобождён).
+pub fn task_alive(pid: usize) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        TASKS.get(pid)
+            .and_then(|t| t.as_ref())
+            .map_or(false, |t| t.state != TaskState::Finished)
+    })
 }
 
 /// Блокирует шелл до завершения foreground-задачи `pid`, отдавая CPU программе.
@@ -742,9 +802,10 @@ pub fn wait_for_polled(pid: usize, poll: fn(usize) -> bool) -> bool {
         // Ждём следующего тика, но остаёмся в ротации: задача, ушедшая в
         // Blocked до конца программы, планировщиком больше не запускается —
         // и poll (а с ним Ctrl+C) не выполнился бы никогда. Поэтому
-        // засыпаем ровно на тик и просыпаемся: это 100 раз в секунду, ровно
-        // столько же, сколько обычных preempt-переключений.
-        let target = TICKS.load(Ordering::SeqCst) + 1;
+        // засыпаем на 10 мс (прежние 100 пробуждений в секунду при PIT
+        // 100 Гц) и просыпаемся: чаще шеллу незачем, а каждое пробуждение —
+        // это syscall и запуск poll.
+        let target = TICKS.load(Ordering::SeqCst) + TICKS_PER_SEC / 100;
         block_until_tick(target);
         while TICKS.load(Ordering::SeqCst) < target {
             crate::halt::hlt();
@@ -800,6 +861,30 @@ pub fn resume(pid: usize) -> bool {
     })
 }
 
+/// Есть ли кроме текущей задачи хоть одна, готовая к работе прямо сейчас.
+///
+/// Нужен syscall-пути сна: если такая задача есть, `hlt()` перед
+/// переключением не нужен — CPU уходит другому сразу, а не ждёт ближайшего
+/// прерывания таймера. Без этой проверки каждое `abi_sleep` держало
+/// процессор впрок и откладывало все события — включая мышь и клавиатуру —
+/// до следующего тика.
+pub fn others_ready() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let cur = CURRENT.load(Ordering::SeqCst);
+        for i in 0..MAX_TASKS {
+            if i == cur {
+                continue;
+            }
+            if let Some(t) = TASKS[i].as_ref() {
+                if t.state == TaskState::Ready && !t.suspended {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
 /// Помечает текущую задачу Blocked до тика `target`; планировщик переведёт её
 /// в Ready, когда `ticks >= target`. Сама задача при этом не спит (не делает
 /// hlt) — она просто уходит с ротации до указанного момента, поэтому спящие
@@ -833,9 +918,11 @@ pub fn sleep_until(target: u64) {
 /// Вызывается из диспетчера `exit()` и из обработчика user-исключений.
 /// Дальше asm (`int80`/фолт-путь) переключается на следующую задачу.
 pub fn exit_current() {
+    let code = unsafe { core::ptr::read_volatile(crate::progabi::EXIT_CODE as *const i32) };
     x86_64::instructions::interrupts::without_interrupts(|| unsafe {
         let cur = CURRENT.load(Ordering::SeqCst);
         if let Some(t) = TASKS[cur].as_mut() {
+            t.exit_code = code;
             if t.state != TaskState::Finished {
                 t.state = TaskState::Finished;
             }
@@ -884,6 +971,8 @@ pub struct ProcInfo {
     /// Приостановлена ли задача (`pause`) — у неактивных рабочих столов.
     pub suspended: bool,
     pub ticks: u64,
+    /// uid, от имени которого задача работает с файлами.
+    pub uid: u16,
 }
 
 /// Заполняет `out` информацией о задачах для команды `ps`.
@@ -904,6 +993,7 @@ pub fn list(out: &mut Vec<ProcInfo>) {
                     state: state_str(t.state),
                     suspended: t.suspended,
                     ticks: t.ticks,
+                    uid: t.uid,
                 });
             }
         }
@@ -915,6 +1005,13 @@ pub fn list(out: &mut Vec<ProcInfo>) {
 pub fn task_state(pid: usize) -> Option<TaskState> {
     x86_64::instructions::interrupts::without_interrupts(|| unsafe {
         TASKS.get(pid).and_then(|t| t.as_ref()).map(|t| t.state)
+    })
+}
+
+/// uid задачи по PID. Не аллоцирует. None — задача отсутствует.
+pub fn task_uid(pid: usize) -> Option<u16> {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        TASKS.get(pid).and_then(|t| t.as_ref()).map(|t| t.uid)
     })
 }
 

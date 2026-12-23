@@ -18,7 +18,8 @@ static void clear_screen(void);
 static const char COMMANDS[][8] = {
     "help", "pwd", "ls", "cd", "mkdir", "rmdir", "touch", "rm",
     "cat", "cp", "mv", "find", "echo", "run", "bg", "ps",
-    "top", "kill", "init", "clear", "version",
+    "top", "kill", "init", "clear", "version", "sudo", "su", "exit",
+    "config",
 };
 
 static const char DESCS[][40] = {
@@ -30,6 +31,8 @@ static const char DESCS[][40] = {
     "Run a program from VFS", "Run a background task", "List running tasks",
     "Live task monitor, q to quit", "Terminate a background task",
     "Manage init services", "Clear screen", "Show OS version",
+    "Run a command as root", "Log in as another user (su [user])",
+    "Leave a user shell", "Show/change /etc/vita.conf",
 };
 
 #define NUM_COMMANDS ((int)(sizeof(COMMANDS) / sizeof(COMMANDS[0])))

@@ -1,5 +1,5 @@
 /* programs/common/vitauser.h — общие мелочи для программ, работающих с
- * учётными записями (sudo, adduser, removeuser).
+ * учётными записями (sudouser).
  *
  * Общей libc в системе нет, поэтому и вывод в VGA, и чтение клавиатуры, и
  * вызовы системных функций приходится писать руками. Здесь они собраны один
@@ -17,6 +17,9 @@
 
 /* ─── Адреса трамплинов (см. src/progabi.rs) ─────────────────────────── */
 #define TICKS_PTR   0x7800
+#define HLT_PTR     0x7808
+#define VFS_READ_PTR 0x7818
+#define SLEEP_PTR   0x7820
 #define KBHIT_PTR   0x7828
 #define KBREAD_PTR  0x7830
 #define IOCTL_PTR   0x7838
@@ -30,8 +33,27 @@
 #define USERDEL_PTR 0x7888
 #define EXEC_PTR    0x7890
 #define WAIT_PTR    0x7898
+#define DISK_LIST_PTR 0x78B0
+#define BIN_LIST_PTR  0x78B8
+#define INSTALL_PTR   0x78C0
+#define REBOOT_PTR    0x78C8
+#define LOGIN_PTR     0x78D0
+#define PROC_LIST_PTR 0x78E0
+#define KILL_PTR      0x78E8
+#define SYSINFO_PTR   0x78F0
+#define SHELL_PTR     0x7958
+#define REAP_PTR      0x7960
 
 typedef unsigned long long (*fn_ticks)(void);
+
+/* Тиков PIT в секунде: таймер ядра настроен на 1000 Гц (тик = 1 мс),
+ * см. scheduler::TICKS_PER_SEC в src/scheduler.rs. Все паузы и таймауты
+ * считаются отсюда: abi_sleep(abi_ticks() + N) — это N миллисекунд. */
+#define TICKS_PER_SEC 1000ULL
+
+typedef void (*fn_hlt)(void);
+typedef int (*fn_vfs_read)(const char *, void *, unsigned int);
+typedef int (*fn_sleep)(unsigned long long);
 typedef int (*fn_kbhit)(void);
 typedef int (*fn_kbread)(void);
 typedef int (*fn_ioctl)(int, unsigned long);
@@ -42,8 +64,22 @@ typedef int (*fn_useradd)(const char *, const char *);
 typedef int (*fn_userdel)(const char *);
 typedef int (*fn_exec)(const char *, unsigned int, const char **);
 typedef int (*fn_wait)(unsigned int);
+typedef int (*fn_disk_list)(void *, unsigned int);
+typedef int (*fn_bin_list)(char *, unsigned int);
+typedef int (*fn_install)(unsigned int, const char *, const char *, const char *);
+typedef void (*fn_reboot)(void);
+typedef int (*fn_login)(const char *, const char *);
+typedef int (*fn_proc_list)(void *, unsigned int);
+typedef int (*fn_kill)(unsigned int);
+typedef int (*fn_sysinfo)(void *, unsigned int);
+typedef int (*fn_shell)(unsigned int, const char *, char *, unsigned int);
+typedef int (*fn_reap)(unsigned int);
 
 #define abi_ticks()   ((*(volatile fn_ticks *)TICKS_PTR)())
+#define abi_hlt()     ((*(volatile fn_hlt *)HLT_PTR)())
+#define abi_vfs_read(p, b, m) \
+    ((*(volatile fn_vfs_read *)VFS_READ_PTR)((p), (b), (m)))
+#define abi_sleep(t)  ((*(volatile fn_sleep *)SLEEP_PTR)((t)))
 #define abi_kbhit()   ((*(volatile fn_kbhit *)KBHIT_PTR)())
 #define abi_kbread()  ((*(volatile fn_kbread *)KBREAD_PTR)())
 #define abi_ioctl(c, a) ((*(volatile fn_ioctl *)IOCTL_PTR)((c), (a)))
@@ -54,19 +90,81 @@ typedef int (*fn_wait)(unsigned int);
 #define abi_userdel(n) ((*(volatile fn_userdel *)USERDEL_PTR)(n))
 #define abi_exec(p, c, a) ((*(volatile fn_exec *)EXEC_PTR)((p), (c), (a)))
 #define abi_wait(p)   ((*(volatile fn_wait *)WAIT_PTR)(p))
+#define abi_disk_list(b, m) ((*(volatile fn_disk_list *)DISK_LIST_PTR)((b), (m)))
+#define abi_bin_list(b, m)  ((*(volatile fn_bin_list *)BIN_LIST_PTR)((b), (m)))
+#define abi_install(i, d, n, p) \
+    ((*(volatile fn_install *)INSTALL_PTR)((i), (d), (n), (p)))
+#define abi_reboot()  ((*(volatile fn_reboot *)REBOOT_PTR)())
+#define abi_login(u, p) ((*(volatile fn_login *)LOGIN_PTR)((u), (p)))
+#define abi_proc_list(b, m) \
+    ((*(volatile fn_proc_list *)PROC_LIST_PTR)((b), (m)))
+#define abi_kill(p)   ((*(volatile fn_kill *)KILL_PTR)(p))
+#define abi_sysinfo(b, m) \
+    ((*(volatile fn_sysinfo *)SYSINFO_PTR)((b), (m)))
+/* op 0: выполнить строку команды; op 1: получить приглашение шелла. */
+#define abi_shell(op, cmd, buf, max) \
+    ((*(volatile fn_shell *)SHELL_PTR)((op), (cmd), (buf), (max)))
+#define abi_reap(p)   ((*(volatile fn_reap *)REAP_PTR)((p)))
+
+/* ─── Снимок задач и системных счётчиков (см. src/syscall.rs) ────────────
+ *
+ * Раскладка обязана совпадать с sys_proc_list/sys_sysinfo: ядро пишет поля
+ * по фиксированным смещениям, а не копирует struct. Размеры: 64 + 64 байта. */
+#define VU_PROC_SIZE 64
+#define VU_PROC_CURRENT   1
+#define VU_PROC_SUSPENDED 2
+
+struct vu_proc {
+    unsigned int pid;              /* 0 */
+    unsigned int state;            /* 4: 0 ready, 1 running, 2 blocked, 3 finished */
+    unsigned int flags;            /* 8 */
+    unsigned int uid;              /* 12 */
+    unsigned long long ticks;      /* 16 */
+    char name[40];                 /* 24 */
+};
+
+struct vu_sysinfo {
+    unsigned long long ticks;      /* 0 */
+    unsigned long long heap_used;  /* 8 */
+    unsigned long long heap_total; /* 16 */
+    unsigned long long heap_peak;  /* 24 */
+    unsigned int task_count;       /* 32 */
+    unsigned int ready_count;      /* 36 */
+    unsigned int total_kb;         /* 40 */
+    unsigned int used_kb;          /* 44 */
+    unsigned int current_pid;      /* 48 */
+    unsigned int reserved;         /* 52 */
+    unsigned long long reserved2;  /* 56 */
+};
 
 /* ─── Вывод в VGA ────────────────────────────────────────────────────────
  *
  * Программа пишет в свой кусок текстового экрана начиная с vga_offset,
  * который ядро передаёт в rdx. В конце обязательно сообщаем шеллу, где
- * остановились (EXIT_ROW/EXIT_COL), иначе промпт нарисуется поверх вывода. */
+ * остановились (EXIT_ROW/EXIT_COL), иначе промпт нарисуется поверх вывода.
+ *
+ * Размер сетки не 80x30: композитор выбирает его под разрешение монитора
+ * (см. fit_grid в src/fb.rs) и публикует в GRID_COLS/GRID_ROWS. Читаем один
+ * раз при старте, иначе перенос строки и выход за нижнюю границу считались
+ * бы по старой сетке. */
+
+#define GRID_COLS_P 0x78A0
+#define GRID_ROWS_P 0x78A4
 
 static unsigned int vu_row;
 static unsigned int vu_col;
+static unsigned int vu_cols = 80;
+static unsigned int vu_rows = 30;
 
 static void vu_init(unsigned int vga_offset) {
-    vu_row = vga_offset / 160;
-    vu_col = (vga_offset % 160) / 2;
+    unsigned int c = *(volatile unsigned int *)GRID_COLS_P;
+    unsigned int r = *(volatile unsigned int *)GRID_ROWS_P;
+    if (c >= 16 && c <= 1024)
+        vu_cols = c;
+    if (r >= 4 && r <= 512)
+        vu_rows = r;
+    vu_row = vga_offset / (vu_cols * 2);
+    vu_col = (vga_offset % (vu_cols * 2)) / 2;
 }
 
 static void vu_put(char ch, char attr) {
@@ -79,13 +177,17 @@ static void vu_put(char ch, char attr) {
         if (vu_col != 0)
             vu_row++;
         vu_col = 0;
-    } else if (vu_col >= 80) {
+        if (vu_row >= vu_rows)
+            vu_row = vu_rows - 1;
+        return;
+    }
+    if (vu_col >= vu_cols) {
         vu_row++;
         vu_col = 0;
     }
-    if (vu_row >= 30)
-        vu_row = 29;
-    unsigned int off = (vu_row * 80 + vu_col) * 2;
+    if (vu_row >= vu_rows)
+        vu_row = vu_rows - 1;
+    unsigned int off = (vu_row * vu_cols + vu_col) * 2;
     vga[off] = ch;
     vga[off + 1] = attr;
     vu_col++;
@@ -177,9 +279,11 @@ static int vu_read_line(char *buf, int max, int echo) {
     int n = 0;
     int shift = 0;
     for (;;) {
-        /* Ждём клавишу; без hlt задача крутилась бы вхолостую. */
+        /* Ждём клавишу. Раньше здесь кручился `abi_ticks()` — плотный цикл
+         * системных вызовов, который жёг CPU вместо сна; `abi_hlt` отдаёт
+         * задачу планировщику до следующего тика. */
         while (!abi_kbhit())
-            abi_ticks();
+            abi_hlt();
         unsigned int sc = (unsigned int)abi_kbread();
         if (sc & 0x80) {
             if (sc == 0xAA) /* отпускание Shift */

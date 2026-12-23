@@ -4,9 +4,10 @@ use crate::keyboard;
 use crate::sysinfo;
 use crate::vfs::Vfs;
 use crate::vga::{
-    COLOR_DARK_GREY, COLOR_LIGHT_CYAN, COLOR_LIGHT_GREEN, COLOR_LIGHT_RED, COLOR_WHITE, Writer,
+    COLOR_LIGHT_CYAN, COLOR_WHITE, Writer,
 };
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 /// Восьмеричное число из строки ("755" -> 0o755). None, если в строке есть
 /// что-то кроме цифр 0..7.
 fn parse_octal(s: &str) -> Option<u16> {
@@ -42,38 +43,114 @@ fn refused(writer: &mut crate::vga::Writer, cmd: &str, action: &str, detail: &st
     }
 }
 
+/// Три попытки ввести пароль указанной учётной записи для `su <user>`.
+/// Ввод без эха: пароль не должен оставаться на экране. Проверяет его ядро
+/// (`user::verify`), отдельному setuid-бинрнику пароль не передаётся.
+fn ask_user_password(writer: &mut Writer, name: &str) -> bool {
+    for _ in 0..3 {
+        writer.set_color(COLOR_LIGHT_CYAN);
+        writer.write_string("[su] password for ");
+        writer.set_color(COLOR_WHITE);
+        writer.write_string(name);
+        writer.write_string(": ");
+        let pass = crate::linein::read_line(writer, false);
+        if crate::user::verify(name, &pass) {
+            return true;
+        }
+        writer.set_color(crate::config::shell_color_error());
+        writer.write_string("Sorry, try again.\n");
+    }
+    writer.set_color(crate::config::shell_color_error());
+    writer.write_string("su: 3 incorrect password attempts\n");
+    false
+}
+
 pub fn run_shell(
     writer: &mut Writer,
     mem: sysinfo::MemInfo,
     vfs: &mut Vfs,
     desk_index: u8,
 ) -> ! {
-    let mut history = keyboard::History::new();
+    // Основной шелл не выходит: если по какой-то причине сессия вернулась
+    // (например, кто-то набрал exit), просто начинаем её заново. Выход из
+    // root-сессии (su) возвращает управление сюда, в родительский шелл.
     loop {
-        // Номер рабочего стола — чтобы было видно, какой из четырёх
-        // терминалов активен (переключение: Ctrl+Shift+1..4).
-        writer.set_color(COLOR_DARK_GREY);
-        writer.write_string("[");
-        writer.set_color(COLOR_LIGHT_GREEN);
-        writer.write_string(alloc::format!("{}", desk_index + 1).as_str());
-        writer.set_color(COLOR_DARK_GREY);
-        writer.write_string("] ");
-        // Кто вошёл: иначе в приглашении не видно, под кем идёт работа.
-        writer.set_color(COLOR_LIGHT_GREEN);
-        writer.write_string(crate::user::current_name().as_str());
-        writer.set_color(COLOR_WHITE);
-        writer.write_string("@");
-        writer.set_color(COLOR_LIGHT_CYAN);
-        writer.write_string(vfs.pwd().as_str());
-        writer.set_color(COLOR_WHITE);
-        writer.write_string("$ ");
+        run_session(writer, mem, vfs, desk_index, false);
+    }
+}
+
+/// Одна сессия шелла. `can_exit` - это вложенная root-сессия `su`: набирать
+/// `exit` там осмысленно, в основной сессии - нет (иначе пропал бы вход).
+fn run_session(
+    writer: &mut Writer,
+    mem: sysinfo::MemInfo,
+    vfs: &mut Vfs,
+    desk_index: u8,
+    can_exit: bool,
+) {
+    let mut history = keyboard::History::with_limit(crate::config::keyboard_history_size());
+    loop {
+        // Приглашение собирается из /etc/vita.conf: какие части показывать,
+        // какими цветами и какими символами. Заводские значения повторяют
+        // прежний вид `[1] user@/path$ `.
+        let show_desk = crate::config::shell_show_desk();
+        let show_user = crate::config::shell_show_user();
+        let show_host = crate::config::shell_show_host();
+        let show_path = crate::config::shell_show_path();
+        let show_layout = crate::config::shell_show_layout();
+        let show_symbol = crate::config::shell_show_symbol();
+        let color_default = crate::config::shell_color_default();
+
+        writer.set_color(color_default);
+        if show_desk {
+            writer.set_color(crate::config::shell_color_desk());
+            writer.write_string("[");
+            writer.set_color(crate::config::shell_color_user());
+            writer.write_string(alloc::format!("{}", desk_index + 1).as_str());
+            writer.set_color(crate::config::shell_color_desk());
+            writer.write_string("] ");
+        }
+        if show_user {
+            writer.set_color(crate::config::shell_color_user());
+            writer.write_string(crate::user::current_name().as_str());
+        }
+        if show_host {
+            writer.set_color(color_default);
+            writer.write_string(crate::config::shell_user_host_sep().as_str());
+            writer.set_color(crate::config::shell_color_host());
+            writer.write_string(crate::config::hostname().as_str());
+        }
+        if show_path {
+            if show_user || show_host {
+                writer.set_color(color_default);
+                let sep = if show_host {
+                    crate::config::shell_host_path_sep()
+                } else {
+                    crate::config::shell_user_host_sep()
+                };
+                writer.write_string(sep.as_str());
+            }
+            writer.set_color(crate::config::shell_color_path());
+            writer.write_string(vfs.pwd().as_str());
+        }
+        if show_symbol {
+            writer.set_color(crate::config::shell_color_symbol());
+            let symbol = if crate::user::current_uid() == crate::user::ROOT_UID {
+                crate::config::shell_root_symbol()
+            } else {
+                crate::config::shell_user_symbol()
+            };
+            writer.write_string(symbol.as_str());
+        }
+        writer.set_color(color_default);
+        writer.write_string(" ");
         // Активная раскладка. Метку печатаем только в русской: иначе
         // приглашение в обычном случае длиннее на четыре символа ради
         // информации, которой и так нет.
-        if keyboard::layout_russian() {
-            writer.set_color(COLOR_LIGHT_RED);
+        if show_layout && keyboard::layout_russian() {
+            writer.set_color(crate::config::shell_color_layout());
             writer.write_string("[RU] ");
-            writer.set_color(COLOR_WHITE);
+            writer.set_color(color_default);
         }
         // Один кадр на всю команду: и весь её вывод, и новое приглашение
         // появляются вместе. Отрисовка на каждой строке означала бы, что
@@ -101,13 +178,22 @@ pub fn run_shell(
                 append_history(vfs, input.as_str());
             }
         }
+        // exit закрывает только вложенную root-сессию. В основной сессии
+        // выходить некуда: пусть будет сказано, что делать вместо этого.
+        if input.trim() == "exit" {
+            if can_exit {
+                return;
+            }
+            writer.write_string("exit: this is the system shell; use shutdown or reboot\n");
+            continue;
+        }
         // Сейчас начинается вывод команды. Занимаем экран: пока шелл печатает,
         // композитор не вмешивается, иначе он поймает экран на середине
         // вывода — а дисковый ввод-вывод внутри команды отдаёт планировщик
         // — и текст поедет по строкам. Свой кадр шелт показывает один раз,
         // в конце команды.
         crate::fb::set_quiet(true);
-        handle_command(input.as_str(), writer, mem, vfs);
+        handle_command(input.as_str(), writer, mem, vfs, desk_index);
         // Вывод закончен: экран снова свободен. Пока он был занят, его
         // освобождали `exec::run_program` и `bg` — там, где экран переходит
         // к ring3-программе, которая рисует себя сама.
@@ -115,9 +201,157 @@ pub fn run_shell(
     }
 }
 
+/// Приглашение графического терминала — то же самое, что печатает обычный
+/// шелл в `run_session`, но без цветов: ring3-программа берёт готовую строку
+/// через SYS_SHELL и рисует её в своём окне.
+pub fn prompt_text() -> alloc::string::String {
+    let mut s = alloc::string::String::new();
+    if crate::config::shell_show_desk() {
+        s.push('[');
+        s.push_str(&alloc::format!("{}", crate::desk::focused() + 1));
+        s.push_str("] ");
+    }
+    if crate::config::shell_show_user() {
+        s.push_str(&crate::user::current_name());
+    }
+    if crate::config::shell_show_host() {
+        s.push_str(crate::config::shell_user_host_sep().as_str());
+        s.push_str(crate::config::hostname().as_str());
+    }
+    if crate::config::shell_show_path() {
+        if crate::config::shell_show_user() || crate::config::shell_show_host() {
+            let sep = if crate::config::shell_show_host() {
+                crate::config::shell_host_path_sep()
+            } else {
+                crate::config::shell_user_host_sep()
+            };
+            s.push_str(sep.as_str());
+        }
+        let p = crate::scheduler::vfs_ptr();
+        if p.is_null() {
+            s.push('/');
+        } else {
+            s.push_str(unsafe { (*p).pwd().as_str() });
+        }
+    }
+    if crate::config::shell_show_symbol() {
+        let symbol = if crate::user::current_uid() == crate::user::ROOT_UID {
+            crate::config::shell_root_symbol()
+        } else {
+            crate::config::shell_user_symbol()
+        };
+        s.push_str(symbol.as_str());
+    }
+    s.push(' ');
+    if crate::config::shell_show_layout() && crate::keyboard::layout_russian() {
+        s.push_str("[RU] ");
+    }
+    s
+}
+
+fn prompt_put(buf: &mut [u8], n: &mut usize, s: &str, color: u8) {
+    for c in s.chars() {
+        if *n + 2 <= buf.len() {
+            buf[*n] = crate::vga::code_page(c);
+            buf[*n + 1] = color;
+            *n += 2;
+        }
+    }
+}
+
+/// Приглашение с цветами для графического терминала: пары (символ CP1251,
+/// атрибут VGA) в точности с теми цветами, какими обычный шелл печатает
+/// приглашение. Фон у всех ячеек чёрный — зелёной подложки нет.
+pub fn prompt_into(buf: &mut [u8]) -> usize {
+    use crate::config as cfg;
+    let mut n = 0usize;
+    if cfg::shell_show_desk() {
+        prompt_put(buf, &mut n, "[", cfg::shell_color_desk());
+        prompt_put(
+            buf,
+            &mut n,
+            &alloc::format!("{}", crate::desk::focused() + 1),
+            cfg::shell_color_user(),
+        );
+        prompt_put(buf, &mut n, "] ", cfg::shell_color_desk());
+    }
+    if cfg::shell_show_user() {
+        prompt_put(buf, &mut n, &crate::user::current_name(), cfg::shell_color_user());
+    }
+    if cfg::shell_show_host() {
+        prompt_put(buf, &mut n, &cfg::shell_user_host_sep(), cfg::shell_color_default());
+        prompt_put(buf, &mut n, &crate::config::hostname(), cfg::shell_color_host());
+    }
+    if cfg::shell_show_path() {
+        if cfg::shell_show_user() || cfg::shell_show_host() {
+            let sep = if cfg::shell_show_host() {
+                cfg::shell_host_path_sep()
+            } else {
+                cfg::shell_user_host_sep()
+            };
+            prompt_put(buf, &mut n, &sep, cfg::shell_color_default());
+        }
+        let p = crate::scheduler::vfs_ptr();
+        let pwd = if p.is_null() {
+            alloc::string::String::from("/")
+        } else {
+            unsafe { (*p).pwd() }
+        };
+        prompt_put(buf, &mut n, &pwd, cfg::shell_color_path());
+    }
+    if cfg::shell_show_symbol() {
+        let symbol = if crate::user::current_uid() == crate::user::ROOT_UID {
+            cfg::shell_root_symbol()
+        } else {
+            cfg::shell_user_symbol()
+        };
+        prompt_put(buf, &mut n, &symbol, cfg::shell_color_symbol());
+    }
+    prompt_put(buf, &mut n, " ", cfg::shell_color_default());
+    if cfg::shell_show_layout() && crate::keyboard::layout_russian() {
+        prompt_put(buf, &mut n, "[RU] ", cfg::shell_color_layout());
+    }
+    n
+}
+
+/// Графический терминал не сбрасывает ФС на диск после каждой команды: это
+/// давало заметную паузу (десятки миллисекунд дискового PIO) на каждом Enter.
+/// Данные всё равно попадают в кэш VFS и фиксируются при выключении/перезагрузке.
+static SKIP_SYNC: AtomicBool = AtomicBool::new(false);
+
+/// Выполняет одну команду от имени графического терминала (/bin/term).
+///
+/// Шелл в графическом сеансе не запущен: его клавиатура и текстовый экран
+/// отданы окну. Вместо этого term передаёт сюда набранную строку, а ядро
+/// исполняет её всеми обычными командами — `ls`, `cd`, `cat`, `echo` и
+/// остальными — и печатает вывод в текстовую тень 0xB8000. Оттуда term
+/// забирает результат и показывает в своём окне.
+pub fn exec_line(cmd: &str, writer: &mut Writer) {
+    if cmd.trim().is_empty() {
+        return;
+    }
+    let cmd = cmd.trim();
+    /* Историю ведёт сам терминал (стрелки вверх/вниз): писать её ещё и на
+     * диск ядром перед каждой командой — лишний вызов ФС. */
+    let mem = crate::desk::session_mem().unwrap_or(crate::sysinfo::MemInfo {
+        total_usable: 0,
+        usable_regions: 0,
+    });
+    let vfs: &mut Vfs = unsafe { &mut *crate::scheduler::vfs_ptr() };
+    SKIP_SYNC.store(true, Ordering::SeqCst);
+    handle_command(cmd, writer, mem, vfs, crate::desk::focused() as u8);
+    SKIP_SYNC.store(false, Ordering::SeqCst);
+}
+
 /// Разбирает и исполняет командную строку. Поддерживает цепочки `&&`:
 /// сегменты выполняются по порядку, первый неуспех останавливает цепочку.
-fn handle_command(command: &str, writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut Vfs) {
+fn handle_command(
+    command: &str,
+    writer: &mut Writer,
+    mem: sysinfo::MemInfo,
+    vfs: &mut Vfs,
+    desk_index: u8,
+) {
     let raw = tokenize(command.trim());
     if raw.is_empty() {
         return;
@@ -131,7 +365,7 @@ fn handle_command(command: &str, writer: &mut Writer, mem: sysinfo::MemInfo, vfs
             if seg.is_empty() {
                 continue;
             }
-            if !run_one(seg, writer, mem, vfs) {
+            if !run_one(seg, writer, mem, vfs, desk_index) {
                 break;
             }
         }
@@ -139,7 +373,13 @@ fn handle_command(command: &str, writer: &mut Writer, mem: sysinfo::MemInfo, vfs
 }
 
 /// Исполняет один сегмент (без "&&"). false - команда не удалась.
-fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut Vfs) -> bool {
+fn run_one(
+    raw: &[&str],
+    writer: &mut Writer,
+    mem: sysinfo::MemInfo,
+    vfs: &mut Vfs,
+    desk_index: u8,
+) -> bool {
     // Перенаправления: `> file` (перезапись), `>> file` (дозапись),
     // `< file` (ввод из файла). Операторы вырезаются из args и обрабатываются
     // отдельно для команд, поддерживающих редирект (echo, cat).
@@ -169,13 +409,21 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
         }
     }
 
-    // sudo <команда>. Пароль проверяет настоящая программа /bin/sudo (она
+    // adduser/removeuser — исторические имена. Обе команды теперь подкоманды
+    // /bin/sudouser, поэтому подставляем имя программы, а дальше работает
+    // обычная ветка запуска. Так же, как `sudo`, эти имена остаются удобными
+    // псевдонимами одной программы.
+    if matches!(args.first(), Some(&"adduser") | Some(&"removeuser")) {
+        args.insert(0, "sudouser");
+    }
+
+    // sudo <команда>. Пароль проверяет настоящая программа /bin/sudouser (она
     // одна умеет спросить пароль и не может быть подменена: /bin принадлежит
     // root), а сама команда выполняется уже с правами root.
     //
     // Права поднимаются на время одной команды и возвращаются обратно. Так
     // работают и встроенные команды шелла (ls, rm, cp), которых в /bin нет,
-    // и настоящие программы (/bin/adduser) — последние дополнительно
+    // и настоящие программы (/bin/sudouser) — последние дополнительно
     // запускаются от uid 0 через exec::run_program.
     if let ["sudo", rest @ ..] = args.as_slice() {
         if rest.is_empty() {
@@ -198,9 +446,9 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
             inner.push(f);
         }
         // -v: только спросить пароль (sudo -v), без запуска команды.
-        let asked = exec::run_program(writer, &["sudo", "-v"], mem);
+        let asked = exec::run_program(writer, &["sudouser", "-v"], mem);
         if !asked {
-            writer.write_string("sudo: cannot run /bin/sudo\n");
+            writer.write_string("sudo: cannot run /bin/sudouser\n");
             return false;
         }
         if exec::last_exit_code() != 0 {
@@ -208,11 +456,70 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
         }
         let saved = crate::user::current_uid();
         crate::user::set_current_uid(crate::user::ROOT_UID);
-        let ok = run_one(inner.as_slice(), writer, mem, vfs);
+        let ok = run_one(inner.as_slice(), writer, mem, vfs, desk_index);
         crate::user::set_current_uid(saved);
         let _g = crate::scheduler::vfs_lock();
-        crate::vitafs::sync_all();
+        sync_if_configured();
         return ok;
+    }
+
+    // su [пользователь] — войти в сессию другого пользователя (вложенный
+    // шелл). Без аргумента или с `root` — root-сессия: своего пароля у неё
+    // нет, право входа даёт только уже полученный uid 0 (`sudo su` или работа
+    // из-под root), иначе это был бы обход пароля sudo.
+    //
+    // Для обычной учётной записи: root переключается без пароля, остальные
+    // вводят пароль этой учётной записи (как в обычном su). Проверка идёт
+    // прямо здесь, в ядре: шелл — ядерная задача, и пароль не нужно передавать
+    // отдельной программе.
+    //
+    // Сессия выполняется БЕЗ VFS_LOCK (как и любая foreground-программа):
+    // вложенный шелл берёт лок на каждую свою команду сам, а нереентерабельный
+    // лок, взятый здесь, запер бы его навсегда.
+    if let ["su", rest @ ..] = args.as_slice() {
+        let target = match rest {
+            [] => "root",
+            [name] => *name,
+            _ => {
+                writer.write_string("usage: su [user]\n");
+                return false;
+            }
+        };
+        let current = crate::user::current_uid();
+        let target_uid = if target == "root" {
+            if current != crate::user::ROOT_UID {
+                writer.write_string("su: permission denied (use 'sudo su')\n");
+                return false;
+            }
+            crate::user::ROOT_UID
+        } else {
+            match crate::user::lookup(target) {
+                Some(account) if !account.is_root() => account.uid,
+                _ => {
+                    writer.write_string("su: no such user: ");
+                    writer.write_string(target);
+                    writer.write_string("\n");
+                    return false;
+                }
+            }
+        };
+        // Чужой пароль нужен, только если мы не root и входим не в свою же
+        // учётную запись.
+        if current != crate::user::ROOT_UID
+            && target_uid != current
+            && !ask_user_password(writer, target)
+        {
+            return false;
+        }
+        crate::user::set_current_uid(target_uid);
+        run_session(writer, mem, vfs, desk_index, true);
+        crate::user::set_current_uid(current);
+        // Вернулись из вложенной сессии по exit: экран снова занят
+        // родительской командой, она освободит его в конце своего вывода.
+        crate::fb::set_quiet(true);
+        let _g = crate::scheduler::vfs_lock();
+        sync_if_configured();
+        return true;
     }
 
     // Foreground-программы (`run X` и неизвестные команды) исполняются БЕЗ
@@ -225,7 +532,7 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
             writer.write_string("run: file not found\n");
         }
         let _g = crate::scheduler::vfs_lock();
-        crate::vitafs::sync_all();
+        sync_if_configured();
         return ok;
     }
 
@@ -236,7 +543,7 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
     if let ["bg", name, args @ ..] = args.as_slice() {
         bg_task(writer, name, args);
         let _g = crate::scheduler::vfs_lock();
-        crate::vitafs::sync_all();
+        sync_if_configured();
         // Фоновая задача рисует себя сама (пишет в 0xB8000 напрямую, её
         // кадры рисует композитор), поэтому на её время экран свободен.
         crate::fb::set_quiet(false);
@@ -276,19 +583,7 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
     if let ["ping", addr] = args.as_slice() {
         crate::net::ping(writer, addr);
         let _g = crate::scheduler::vfs_lock();
-        crate::vitafs::sync_all();
-        return true;
-    }
-
-    // `top` VFS не трогает, а держит терминал минутами — значит, под
-    // VFS_LOCK он столько же блокировал бы весь файловый доступ. Хуже: при
-    // переключении рабочего стола top приостанавливается, его guard остаётся
-    // лежать на стеке спящей задачи, и лок уже никто не снимет — все
-    // файловые команды зависнут навсегда. Выполняем БЕЗ лока.
-    if let ["top"] = args.as_slice() {
-        crate::top::run(writer);
-        let _g = crate::scheduler::vfs_lock();
-        crate::vitafs::sync_all();
+        sync_if_configured();
         return true;
     }
 
@@ -300,7 +595,11 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
             writer.clear_screen();
         }
         ["version"] => {
-            writer.write_string("VitaminOS26 v0.1.0\n");
+            writer.write_string(&alloc::format!(
+                "{} v{}\n",
+                crate::config::os_name(),
+                crate::config::os_version()
+            ));
         }
         ["ls", path] => {
             fs::list_files(writer, vfs, path);
@@ -452,7 +751,7 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
             // в памяти: иначе команда, отданная несколько шагов назад, была бы
             // не видна до следующей пачки (HISTORY_BATCH) или до выключения.
             let mut data = vfs
-                .cat("/var/log/history.log")
+                .cat(crate::config::shell_history_file().as_str())
                 .map(|d| d.to_vec())
                 .unwrap_or_default();
             unsafe {
@@ -477,6 +776,9 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
         }
         ["init", sub @ ..] => {
             crate::init::cmd(writer, vfs, sub);
+        }
+        ["config", sub @ ..] => {
+            crate::config::cmd(writer, vfs, sub);
         }
         ["ln", "-s", target, link] => {
             if vfs.symlink(target, link).is_err() {
@@ -608,10 +910,14 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
             }
         }
         ["install"] => {
-            // Интерактивный установщик. Мы держим VFS_LOCK: во время установки
-            // blockdev переключается между устройствами, и параллельный доступ
-            // фоновых задач к ФС испортил бы кэш.
-            crate::install::run(writer, vfs);
+            // Установщик - отдельная программа /bin/installer. VFS_LOCK
+            // отпускаем: программа работает через ABI и сама вызывает
+            // привилегированный SYS_INSTALL, который блокирует ФС на время
+            // копирования.
+            drop(_vfs_guard);
+            if !exec::run_program(writer, &["installer"], mem) {
+                writer.write_string("install: /bin/installer not found\n");
+            }
         }
         _ => {
             // Неизвестная команда: пробуем .bin-программу в foreground.
@@ -624,13 +930,25 @@ fn run_one(raw: &[&str], writer: &mut Writer, mem: sysinfo::MemInfo, vfs: &mut V
                 writer.write_string("\nType 'help' for available commands.\n");
             }
             let _g = crate::scheduler::vfs_lock();
-            crate::vitafs::sync_all();
+            sync_if_configured();
             return ok;
         }
     }
 
-    crate::vitafs::sync_all();
+    sync_if_configured();
     true
+}
+
+/// Сброс ФС на диск после команды, если включён `fs.sync_on_command`.
+/// Выключение и перезагрузка всегда синхронизируются отдельно: там пропуск
+/// означал бы потерю только что записанных данных.
+fn sync_if_configured() {
+    if SKIP_SYNC.load(Ordering::SeqCst) {
+        return;
+    }
+    if crate::config::fs_sync_on_command() {
+        crate::vitafs::sync_all();
+    }
 }
 
 fn tokenize(command: &str) -> Vec<&str> {
@@ -644,15 +962,18 @@ fn tokenize(command: &str) -> Vec<&str> {
 /// десятки миллисекунд на команду на реальном диске, и всё это время тик
 /// таймера стоит (дисковый PIO идёт с IF=0, плюс `commit_portion` замораживает
 /// планирование) - экран не обновляется, и вывод команды выглядит построчным.
-/// Теперь строки копятся в памяти и уходят на диск пачками по HISTORY_BATCH.
-const HISTORY_BATCH: usize = 32;
+/// Теперь строки копятся в памяти и уходят на диск пачками по
+/// `shell.history_batch` (см. /etc/vita.conf).
+fn history_batch() -> usize {
+    crate::config::shell_history_batch().max(1)
+}
 
 /// Незаписанные строки журнала. Доступ только под VFS_LOCK (см. вызовы).
 static mut PENDING: Option<alloc::string::String> = None;
 static mut PENDING_LINES: usize = 0;
 
 /// Сбрасывает накопленный журнал на диск. Вызывается при выключении и
-/// перезагрузке, а также автоматически каждые HISTORY_BATCH команд.
+/// перезагрузке, а также автоматически каждые `shell.history_batch` команд.
 fn flush_history(vfs: &mut Vfs) {
     unsafe {
         let pending = match PENDING.as_mut() {
@@ -663,20 +984,23 @@ fn flush_history(vfs: &mut Vfs) {
             }
         };
         PENDING_LINES = 0;
+        let path = crate::config::shell_history_file();
+        let limit = crate::config::shell_history_limit();
         let mut out = vfs
-            .cat("/var/log/history.log")
+            .cat(path.as_str())
             .map(|d| d.to_vec())
             .unwrap_or_default();
         // Журнал ограничен по размеру: обрезаем начало, а не конец.
-        if out.len() + pending.len() > 8192 {
-            out = out[out.len().saturating_sub(4096)..].to_vec();
+        if out.len() + pending.len() > limit {
+            let keep = limit / 2;
+            out = out[out.len().saturating_sub(keep)..].to_vec();
         }
         out.extend_from_slice(pending.as_bytes());
-        let _ = vfs.write_file("/var/log/history.log", &out);
+        let _ = vfs.write_file(path.as_str(), &out);
     }
 }
 
-/// Дописывает команду в /var/log/history.log (в RAM; на диск - пачками).
+/// Дописывает команду в журнал истории (в RAM; на диск - пачками).
 fn append_history(vfs: &mut Vfs, line: &str) {
     if line.trim().is_empty() {
         return;
@@ -686,7 +1010,7 @@ fn append_history(vfs: &mut Vfs, line: &str) {
         p.push_str(line);
         p.push('\n');
         PENDING_LINES += 1;
-        if PENDING_LINES >= HISTORY_BATCH {
+        if PENDING_LINES >= history_batch() {
             flush_history(vfs);
         }
     }

@@ -172,7 +172,7 @@ pub fn run_program(writer: &mut Writer, args: &[&str], mem: sysinfo::MemInfo) ->
 
         // Общий протокол: программа может сообщить ядру, куда поставить курсор
         // после выхода (EXIT_ROW < 0 - не трогать позицию) и какой код
-        // возврата она выдаёт (например, sudo -v сообщает им об успешной
+        // возврата она выдаёт (например, sudouser -v сообщает им об успешной
         // проверке пароля).
         unsafe {
             core::ptr::write_volatile(0x708C as *mut i32, -1);
@@ -253,9 +253,26 @@ pub fn run_program(writer: &mut Writer, args: &[&str], mem: sysinfo::MemInfo) ->
                             new_size,
                         );
                     }
-                    scheduler::with_vfs(|vfs| {
-                        let _ = vfs.write_file(fname, &new_data);
+                    // vita рисует «Saved!» сразу по Ctrl+S и о результате
+                    // записи не знает: файл пишет ядро после выхода. Молчать
+                    // об отказе нельзя - иначе правка /etc/login.conf без
+                    // root выглядит сохранённой, но пропадает.
+                    let saved = scheduler::with_vfs(|vfs| {
+                        vfs.write_file(fname, &new_data).is_ok()
                     });
+                    if !saved {
+                        if crate::vfs::permission_denied() {
+                            writer.write_string(&alloc::format!(
+                                "vita: permission denied: {}\n",
+                                fname
+                            ));
+                        } else {
+                            writer.write_string(&alloc::format!(
+                                "vita: cannot save: {}\n",
+                                fname
+                            ));
+                        }
+                    }
                 }
             }
         }

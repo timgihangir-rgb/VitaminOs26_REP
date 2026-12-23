@@ -389,6 +389,46 @@ pub unsafe fn map_phys_cached(phys: u64, len: u64) -> Option<u64> {
     map_phys_flags(phys, len, PageTableFlags::PRESENT | PageTableFlags::WRITABLE)
 }
 
+/// Как `map_phys_cached`, но страницы доступны из ring 3. Нужен графическим
+/// клиентам: они пишут пиксели прямо в кадр, минуя syscall на каждую точку.
+/// Адрес в окне `KERNEL_MMIO_BASE + phys` будут видеть все задачи, потому что
+/// create_address_space() копирует высокие записи pml4 в каждое пространство.
+pub unsafe fn map_phys_user(phys: u64, len: u64) -> Option<u64> {
+    map_phys_flags(
+        phys,
+        len,
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+    )
+}
+
+/// Отображает физические страницы по заданному виртуальному адресу в верхней
+/// половине (общей для всех адресных пространств). Нужно разделяемой памяти
+/// окон: клиент и композитор видят одни и те же пиксели по одному адресу.
+///
+/// Вызывать только до создания адресных пространств задач или понимать, что
+/// запись появится в общей таблице верхней половины и станет видна всем.
+pub unsafe fn map_user_phys_at(phys: u64, virt: u64, len: u64) -> Option<()> {
+    let end = virt.checked_add(len)?;
+    let mut pt = OffsetPageTable::new(active_level_4_table(), VirtAddr::new(PHYS_MEM_OFFSET));
+    let mut off = 0u64;
+    while virt + off < end {
+        let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(virt + off)).ok()?;
+        let frame = PhysFrame::containing_address(PhysAddr::new(phys + off));
+        match OffsetPageTable::map_to(
+            &mut pt,
+            page,
+            frame,
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+            &mut FRAME_ALLOC,
+        ) {
+            Ok(tlb) => tlb.flush(),
+            Err(_) => return None,
+        }
+        off += 0x1000;
+    }
+    Some(())
+}
+
 unsafe fn map_phys_flags(phys: u64, len: u64, flags: PageTableFlags) -> Option<u64> {
     let end = phys.checked_add(len)?;
     if end > KERNEL_MMIO_SIZE {

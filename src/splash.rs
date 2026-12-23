@@ -1,7 +1,6 @@
 // src/splash.rs — загрузочный экран: ASCII-баннер + статусы подсистем.
-use crate::vga::{
-    screen_cols, Writer, COLOR_LIGHT_CYAN, COLOR_LIGHT_GREEN, COLOR_LIGHT_RED, COLOR_WHITE,
-};
+use crate::config;
+use crate::vga::{screen_cols, Writer};
 
 const BANNER: &[&str] = &[
     r" _   _ _ _                  _       _____       _____   ____ ",
@@ -15,19 +14,22 @@ const BANNER: &[&str] = &[
 /// Рисует баннер по центру чистого экрана. Аллокации не использует,
 /// поэтому безопасно вызывать даже до инициализации кучи.
 pub fn draw(writer: &mut Writer) {
-    writer.set_color(COLOR_WHITE);
+    if !config::boot_splash() {
+        return;
+    }
+    writer.set_color(config::boot_color_text());
     writer.clear_screen();
-    writer.set_color(COLOR_LIGHT_GREEN);
-    let top_pad = 3;
-    for _ in 0..top_pad {
+    writer.set_color(config::boot_color_banner());
+    for _ in 0..config::boot_pad() {
         writer.write_string("\n");
     }
     for line in BANNER {
         centered(writer, line.trim_end());
     }
     writer.write_string("\n");
-    writer.set_color(COLOR_WHITE);
-    centered(writer, "booting subsystems...");
+    writer.set_color(config::boot_color_text());
+    let subtitle = config::boot_subtitle();
+    centered(writer, subtitle.as_str());
     writer.write_string("\n\n");
     // Баннер рисуется целиком: пока он проявлялся построчно, загрузка
     // выглядела как печать, а не как готовый экран.
@@ -36,22 +38,30 @@ pub fn draw(writer: &mut Writer) {
 
 /// Строка статуса подсистемы: зелёный `[ OK ]` + имя, затем короткая пауза.
 pub fn step(writer: &mut Writer, name: &str) {
-    writer.set_color(COLOR_LIGHT_GREEN);
+    if !config::boot_splash() {
+        return;
+    }
+    writer.set_color(config::boot_color_ok());
     writer.write_string("  [ OK ] ");
-    writer.set_color(COLOR_WHITE);
+    writer.set_color(config::boot_color_text());
     writer.write_string(name);
     writer.write_string("\n");
     // Загрузочный экран - единственное место, где построчное появление
     // уместно: это прогресс, и пауза между строками его смысл.
     writer.sync();
-    pause();
+    if config::boot_pause() {
+        pause();
+    }
 }
 
 /// Строка неудачи (красный `[ FAIL ]`) без паузы.
 pub fn fail(writer: &mut Writer, name: &str) {
-    writer.set_color(COLOR_LIGHT_RED);
+    if !config::boot_splash() {
+        return;
+    }
+    writer.set_color(config::boot_color_fail());
     writer.write_string("  [ FAIL ] ");
-    writer.set_color(COLOR_WHITE);
+    writer.set_color(config::boot_color_text());
     writer.write_string(name);
     writer.write_string("\n");
     writer.sync();
@@ -59,9 +69,11 @@ pub fn fail(writer: &mut Writer, name: &str) {
 
 /// Финал: очищаем экран — дальше начинается интерактивный шелл.
 pub fn finish(writer: &mut Writer) {
-    writer.set_color(COLOR_WHITE);
-    writer.clear_screen();
-    writer.sync();
+    writer.set_color(config::boot_color_text());
+    if config::boot_clear_after() {
+        writer.clear_screen();
+        writer.sync();
+    }
 }
 
 /// Держит загрузочный экран на виду до нажатия Enter. Без этой паузы
@@ -69,11 +81,15 @@ pub fn finish(writer: &mut Writer) {
 /// выглядит как мгновенный переход в пустой шелл. Вызывается после старта
 /// композитора, иначе экран не успевает отрисоваться.
 pub fn wait_enter(writer: &mut Writer) {
+    if !config::boot_splash() || !config::boot_wait_enter() {
+        return;
+    }
     crate::keyboard::flush();
     writer.write_string("\n");
-    writer.set_color(COLOR_LIGHT_CYAN);
-    centered(writer, "press Enter for login...");
-    writer.set_color(COLOR_WHITE);
+    writer.set_color(config::boot_color_hint());
+    let hint = config::boot_press_key();
+    centered(writer, hint.as_str());
+    writer.set_color(config::boot_color_text());
     const ENTER_MAKE: u8 = 0x1C;
     loop {
         if crate::keyboard::kb_hit() {
@@ -106,9 +122,11 @@ fn pit_count() -> u16 {
     }
 }
 
-/// Короткая пауза между строками статуса (~0.1 c до перепрограммирования PIT):
-/// ждём несколько переходов счётчика таймера через ноль. IF=0, прерывания
-/// не мешают; после переключения PIT на 100 Гц пауза просто становится короче.
+/// Короткая пауза между строками статуса: ждём несколько переходов счётчика
+/// таймера через ноль. Пауза работает и до, и после перепрограммирования PIT:
+/// в первом случае счётчик идёт на частоте BIOS (~18 Гц, 4 обёртывания ≈ 0.2 с),
+/// после `init_pit` (1000 Гц) — 4 обёртывания ≈ 4 мс, то есть загрузочные
+/// строки после запуска таймера появляются почти мгновенно.
 fn pause() {
     let mut prev = pit_count();
     let mut wraps = 0u8;

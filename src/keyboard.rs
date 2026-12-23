@@ -31,28 +31,53 @@ static DESK_TARGET: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8:
 /// сканкодов - из другого контекста.
 static LAYOUT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// Горячие клавиши можно выключить из /etc/vita.conf. Флаги читаются прямо
+/// в обработчике прерывания, поэтому это атомики, а не Spinlock конфига.
+static LAYOUT_SWITCH: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+static DESK_SWITCH: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
 /// Активная раскладка: `false` - латиница, `true` - ЙЦУКЕН.
 pub fn layout_russian() -> bool {
     LAYOUT.load(core::sync::atomic::Ordering::Relaxed) != 0
 }
 
+/// Устанавливает раскладку (из /etc/vita.conf при загрузке и `config reload`).
+pub fn set_layout_russian(on: bool) {
+    LAYOUT.store(on as u8, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Разрешает/запрещает Ctrl+Alt+letter.
+pub fn set_layout_switch(on: bool) {
+    LAYOUT_SWITCH.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Разрешает/запрещает Ctrl+Shift+1..4.
+pub fn set_desk_switch(on: bool) {
+    DESK_SWITCH.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 extern "x86-interrupt" fn keyboard_irq_handler(_frame: x86_64::structures::idt::InterruptStackFrame) {
     use x86_64::instructions::port::Port;
-    let status: u8 = unsafe { Port::new(STATUS_PORT).read() };
-    if status & 0x1 != 0 {
-        let sc: u8 = unsafe { Port::new(DATA_PORT).read() };
-        // Если клавиатура подключена по USB и обслуживается драйвером usb.rs,
-        // 8042 в BIOS с legacy-эмуляцией повторяет те же нажатия. Читаем
-        // порт, чтобы не переполнить буфер контроллера, но в поток не идём.
-        if !crate::usb::owns_keyboard() {
-            handle_scancode(sc);
-        }
-    }
+    // 8042 делит один выходной буфер между клавиатурой и мышью. Не читаем
+    // порт сами: общий дренаж смотрит бит 5 статуса и разводит байты по
+    // правильным потокам. Иначе байт мыши уходит в handle_scancode и пакет
+    // навсегда ломается.
+    crate::mouse::drain();
     unsafe {
         let mut eoi = Port::new(0x20);
         eoi.write(0x20u8);
     }
     KBD_COUNT.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Отдаёт байт от клавиатуры в общую обработку. Вызывается дренажом 8042
+/// (мышиный обработчик тоже может вычитать клавиатурный байт первым).
+pub fn feed_scancode(sc: u8) {
+    if !crate::usb::owns_keyboard() {
+        handle_scancode(sc);
+    }
 }
 
 /// Общая часть для обоих источников ввода (PS/2 по IRQ1 и USB по отчётам
@@ -62,6 +87,8 @@ fn handle_scancode(sc: u8) {
     let ctrl = MOD_CTRL.load(Ordering::Relaxed);
     let shift = MOD_SHIFT.load(Ordering::Relaxed);
     let alt = MOD_ALT.load(Ordering::Relaxed);
+    let layout_switch = LAYOUT_SWITCH.load(Ordering::Relaxed);
+    let desk_switch = DESK_SWITCH.load(Ordering::Relaxed);
     let make = sc & 0x80 == 0;
     // Горячие клавиши наружу не отдаём: ни строке ввода, ни тем более
     // foreground-программе (snake/web Ctrl+C не понимают — а цифра от
@@ -83,7 +110,7 @@ fn handle_scancode(sc: u8) {
                 MOD_CTRL.store(false, Ordering::Relaxed);
             }
             // Ctrl+Shift+1..4 — переключение рабочих столов.
-            0x02..=0x05 if ctrl && shift => {
+            0x02..=0x05 if ctrl && shift && desk_switch => {
                 DESK_TARGET.store(sc - 0x02, Ordering::SeqCst);
                 HOTKEY_PENDING.fetch_or(HOTKEY_DESK, Ordering::SeqCst);
                 consumed = true;
@@ -97,7 +124,7 @@ fn handle_scancode(sc: u8) {
             // Ctrl+Alt+2 это «2», а не «переключить и набрать ф». Саму
             // клавишу при этом съедаем - иначе буква от Ctrl+Alt+F влетела бы
             // в командную строку.
-            0x10..=0x39 if ctrl && alt && is_letter_key(sc) => {
+            0x10..=0x39 if ctrl && alt && layout_switch && is_letter_key(sc) => {
                 LAYOUT.store(1 - LAYOUT.load(Ordering::Relaxed), Ordering::Relaxed);
                 consumed = true;
                 // Модификаторы сбрасываем, как и после других горячих клавиш:
@@ -168,6 +195,14 @@ pub fn poll_hotkeys() -> bool {
         }
     }
     take_hotkey(HOTKEY_CTRL_C)
+}
+
+/// Перевод сканкода в Unicode текущей раскладкой — для графического
+/// терминала: он сам разбирает служебные клавиши, а печатные символы
+/// получает здесь, чтобы работали и US, и ЙЦУКЕН.
+pub fn translate_scancode(sc: u8) -> u32 {
+    let shift = MOD_SHIFT.load(core::sync::atomic::Ordering::Relaxed);
+    translate(sc, shift).map(|c| c as u32).unwrap_or(0)
 }
 
 /// Сбрасывает все неразобранные горячие клавиши. Вызывается при старте
@@ -469,6 +504,7 @@ pub struct History {
     entries: Vec<String>,
     nav_index: usize,
     saved: String,
+    limit: usize,
 }
 
 impl History {
@@ -477,6 +513,17 @@ impl History {
             entries: Vec::new(),
             nav_index: 0,
             saved: String::new(),
+            limit: 100,
+        }
+    }
+
+    /// История с ограничением из /etc/vita.conf (keyboard.history_size).
+    pub fn with_limit(limit: usize) -> Self {
+        History {
+            entries: Vec::new(),
+            nav_index: 0,
+            saved: String::new(),
+            limit: limit.max(1),
         }
     }
 
@@ -490,6 +537,10 @@ impl History {
             return;
         }
         self.entries.push(entry);
+        if self.entries.len() > self.limit {
+            let excess = self.entries.len() - self.limit;
+            self.entries.drain(0..excess);
+        }
         self.nav_index = self.entries.len();
         self.saved.clear();
     }

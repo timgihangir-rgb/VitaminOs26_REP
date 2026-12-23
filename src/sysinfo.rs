@@ -2,6 +2,19 @@ use crate::memory::MemRegion;
 
 const SYSINFO_ADDR: *mut SysInfo = 0x5000 as *mut SysInfo;
 
+/// Общий объём пригодной памяти в КиБ. Запоминается при загрузке, чтобы
+/// системные вызовы (`sysinfo` для /bin/top) могли отдать его без доступа к
+/// карте памяти Multiboot.
+static TOTAL_KB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub fn set_total_kb(bytes: u64) {
+    TOTAL_KB.store((bytes / 1024) as u32, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn total_kb() -> u32 {
+    TOTAL_KB.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Copy)]
 #[repr(C, packed)]
 pub struct SysInfo {
@@ -141,11 +154,11 @@ impl SysInfo {
             _pad: [0; 3],
             cpu_vendor: cpu.vendor,
             cpu_brand: cpu.brand,
-            os_name: str_to_fixed("VitaminOS26"),
-            os_version: str_to_fixed("0.1.0"),
+            os_name: str_to_fixed(&crate::config::os_name()),
+            os_version: str_to_fixed(&crate::config::os_version()),
             kernel_version: str_to_fixed("0.1.0"),
-            shell_name: str_to_fixed("VitaminShell"),
-            shell_version: str_to_fixed("0.1.0"),
+            shell_name: str_to_fixed(&crate::config::shell_name()),
+            shell_version: str_to_fixed(&crate::config::shell_version()),
             bootloader_version: str_to_fixed("GRUB"),
             resolution,
             terminal,
@@ -163,7 +176,7 @@ impl SysInfo {
                 }
                 m
             },
-            net_ip: crate::net::OWN_IP,
+            net_ip: crate::net::own_ip(),
             net_up: net_up as u8,
             disk_dev: str_to_fixed(&disk_name),
             disk_model: str_to_fixed(&disk_model),

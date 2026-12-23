@@ -374,9 +374,11 @@ unsafe fn port_reset(port: u16) -> bool {
         return false;
     }
     wr_reg(off, PORT_RESET);
-    // По спецификации полный сброс занимает не меньше 10 мс; ждём с запасом.
+    // По спецификации полный сброс занимает не меньше 10 мс; ждём с запасом
+    // (тик = 1 мс, поэтому 10 тиков на итерацию — прежние 20 итераций по
+    // 100 Гц-тику, т.е. ~200 мс суммарно).
     for _ in 0..20 {
-        crate::scheduler::sleep_until(crate::scheduler::ticks() + 1);
+        crate::scheduler::sleep_until(crate::scheduler::ticks() + 10);
         if rd_reg(off) & PORT_CCS == 0 {
             return false;
         }
@@ -489,7 +491,9 @@ unsafe fn control(dev: u8, setup: [u8; 8], data: &mut [u8], data_in: bool) -> bo
             crate::vga::serial_putchar(b'\n');
             return false;
         }
-        crate::scheduler::sleep_until(crate::scheduler::ticks() + 1);
+        // FRAMES_WAIT кадров по 10 мс: таймаут остался прежним (~0.3 с),
+        // когда тик был 10 мс.
+        crate::scheduler::sleep_until(crate::scheduler::ticks() + 10);
         waited += 1;
     }
 
@@ -864,8 +868,8 @@ unsafe fn probe_port(port: u16) -> Option<u8> {
         return None;
     }
     // После SET_ADDRESS устройство сбрасывает адрес на 0 и минуту «думает»:
-    // все запросы в это время не проходят.
-    crate::scheduler::sleep_until(crate::scheduler::ticks() + 30);
+    // все запросы в это время не проходят. Тик = 1 мс: 300 тиков = 0.3 с.
+    crate::scheduler::sleep_until(crate::scheduler::ticks() + 300);
 
     let mut dev_desc = [0u8; 18];
     if !read_device_descriptor(DEV_ADDR, &mut dev_desc) {
@@ -959,7 +963,8 @@ pub fn run() {
         if init() {
             let mut last = 0u64;
             loop {
-                crate::scheduler::sleep_until(crate::scheduler::ticks() + 2);
+                // Тик = 1 мс: опрос раз в 20 мс, как и раньше при 100 Гц.
+                crate::scheduler::sleep_until(crate::scheduler::ticks() + 20);
                 poll_once();
                 // В отладочной сборке — раз в секунду: на настоящем железе
                 // это единственный способ понять, доходят ли отчёты.
@@ -972,8 +977,9 @@ pub fn run() {
         } else {
             // Контроллер не нашёлся или клавиатуры нет: задача спит, чтобы
             // не крутить планировщик вхолостую. 8042 продолжает работать.
+            // Тик = 1 мс: 1000 тиков — прежняя секунда.
             loop {
-                crate::scheduler::sleep_until(crate::scheduler::ticks() + 100);
+                crate::scheduler::sleep_until(crate::scheduler::ticks() + 1000);
             }
         }
     }

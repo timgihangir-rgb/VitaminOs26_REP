@@ -72,7 +72,7 @@ void _start(unsigned long argc, char **argv, unsigned int vga_offset) {
 
     draw_score(0);
 
-    /* Движение по таймеру PIT (ядро поставило его на 100 Гц, делитель 11932):
+    /* Движение по таймеру PIT (ядро поставило его на 1000 Гц, делитель 1193):
      * каждый шаг ждём STEP_MS реального времени, а не крутим сырой busy-loop,
      * скорость которого зависит от CPU/QEMU. */
     unsigned int prev_pit = pit_now();
@@ -81,7 +81,7 @@ void _start(unsigned long argc, char **argv, unsigned int vga_offset) {
     for (;;) {
         unsigned int c = pit_now();
         if ((int)c > (int)prev_pit)
-            elapsed_ms += 10;   /* PIT-счётчик обернулся = прошло 10 мс */
+            elapsed_ms += 1;    /* PIT-счётчик обернулся = прошло ~1 мс */
         prev_pit = c;
 
         if (elapsed_ms >= STEP_MS) {
@@ -199,8 +199,8 @@ static void outb(unsigned short port, unsigned char val) {
 }
 
 /* Читает текущее значение счётчика PIT, канал 0 (LATCH + LSB/MSB).
- * Ядро ставит PIT на 100 Гц (делитель 11932, режим 3), т.е. счётчик идёт
- * 11932..0 и перезагружается; каждое "обёртывание" - 10 мс. Чтение через
+ * Ядро ставит PIT на 1000 Гц (делитель 1193, режим 3), т.е. счётчик идёт
+ * 1193..0 и перезагружается; каждое "обёртывание" - 1 мс. Чтение через
  * LATCH не сбрасывает таймер, поэтому оно безопасно для ядра. */
 static unsigned int pit_now(void) {
     unsigned char lsb, msb;

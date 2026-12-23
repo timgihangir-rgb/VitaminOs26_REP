@@ -7,7 +7,8 @@
  *   run web -c /tmp/my.conf <url>    — другой конфиг (см. /etc/web.conf)
  *
  * Настройки — в файле /etc/web.conf (`ключ = значение`, см. раздел «Конфиг»
- * ниже): домашняя страница, ширина текста, User-Agent/Accept, таймауты,
+ * ниже): домашняя страница, ширина текста, User-Agent/Accept/Accept-Language,
+ * таймауты,
  * размер загрузки, глубина истории, нумерация ссылок, строка состояния,
  * печать заголовков ответа, цвет и клавиши. Значения по умолчанию повторяют
  * прежние константы, поэтому отсутствие файла ничего не меняет.
@@ -18,7 +19,9 @@
  * программа крутит циклы `sleep(ticks+2)` — как и положено cooperative-задаче.
  *
  * Рендер как в lynx: режем HTTP-заголовки, распаковываем chunked, стрипуем
- * теги, декодируем сущности/UTF-8. Блочные теги дают структуру — заголовки и
+ * теги, декодируем сущности/UTF-8/windows-1251. Русский текст рисуется в
+ * CP1251 — той же кодовой странице, что у ядра и установщика. Блочные теги
+ * дают структуру — заголовки и
  * абзацы с отступом и пустой строкой, <ul>/<ol> — буллиты и нумерацию,
  * <pre> сохраняет пробелы, <blockquote> — вложенный отступ. Текст
  * оборачивается по ширине, ссылки подписываются [1], [2]… прямо в строке.
@@ -26,8 +29,9 @@
  *
  * Клавиши: стрелки ↑↓ — скролл, PgUp/PgDn/Home/End — экран, ←/→ и TAB —
  * предыдущая/следующая ссылка, Enter или «номер.» — открыть ссылку,
- * g — «го» (ввод адреса), h — назад по истории, q — выход.
- * Буквы настраиваются (key_quit/key_back/key_goto).
+ * g — «го» (ввод адреса), h — назад по истории, q — выход,
+ * s — сохранить тело ответа страницы/файла на диск (как wget, но из браузера).
+ * Буквы настраиваются (key_quit/key_back/key_goto/key_save).
  *
  * Коды результатов net_*: 0 = ok, -1 = EOF (FIN получен, всё прочитано),
  * -2 = EAGAIN (ещё в процессе / данных нет), -3 = ошибка/RST.
@@ -62,6 +66,17 @@
 typedef int (*fn_vread)(const char *, void *, int);
 #define abi_vread(p, b, n) ((*(volatile fn_vread *)VFS_READ_P)(p, b, n))
 
+/* Запись файла: клавиша сохранения пишет тело страницы прямо на диск. */
+#define VFS_WRITE_P 0x7810
+typedef int (*fn_vwrite)(const char *, const void *, int);
+#define abi_vwrite(p, b, n) ((*(volatile fn_vwrite *)VFS_WRITE_P)(p, b, n))
+
+/* Дозапись: сискол за раз принимает не более 64 КиБ, поэтому большие файлы
+ * пишутся кусками (первый — vfs_write, остальные — vfs_append). */
+#define VFS_APPEND_P 0x78D8
+typedef int (*fn_vappend)(const char *, const void *, int);
+#define abi_vappend(p, b, n) ((*(volatile fn_vappend *)VFS_APPEND_P)(p, b, n))
+
 typedef unsigned long long (*fn_ticks)(void);
 typedef int (*fn_sleep)(unsigned long long);
 typedef int (*fn_connect)(const char *, unsigned int);
@@ -92,7 +107,7 @@ static int cursock = -1;
  * на 1920x1080 — 120x33. Раньше тут стояло жёстко 80x30, и браузер писал
  * мимо экрана. */
 #define TEXT_W_MAX 194 /* максимум сетки (200 колонок) минус 6 на « [NN]» */
-#define RX_CAP   98304 /* совпадает с TCP_RX_CAP в ядре: страница целиком */
+#define RX_CAP   1048576 /* 1 МиБ: хватает и на страницу, и на большой файл */
 #define MAX_LINES 800
 #define MAX_LINKS 96
 #define MAX_HIST  12
@@ -105,6 +120,10 @@ static int cursock = -1;
 
 static unsigned char rxbuf[RX_CAP];
 static int rx_total;
+/* Тело текущей страницы в rxbuf (после parse_response): его и сохраняем
+ * клавишей key_save — в исходном виде, до HTML-рендера. */
+static int page_body_off;
+static int page_body_len;
 
 static char lines[MAX_LINES][TEXT_W_MAX + 1];
 static int nlines;
@@ -113,10 +132,20 @@ struct Link {
     int line;     /* строка документа, где стоит ссылка */
     int col_mark; /* колонка, куда вставить «[N]»; -1 — ссылка ещё открыта */
     char href[HREF_MAX];
+    char frag[64]; /* «#якорь» ссылки; на запрос не влияет */
 };
 static struct Link links[MAX_LINKS];
 static int nlinks;
 static int open_link = -1; /* индекс ссылки между <a> и </a> */
+
+/* Якоря страницы (id/name) — для ссылок вида «#section» и «page#section». */
+#define MAX_ANCHORS 64
+struct Anchor {
+    char name[48];
+    int line;
+};
+static struct Anchor anchors[MAX_ANCHORS];
+static int nanchors;
 
 static int vis_num[MAX_LINKS]; /* ссылка -> видимый номер 1.., 0 = не видна */
 static int max_vis;
@@ -124,6 +153,11 @@ static int cur_link = -1; /* выбранная (курсорная) ссылк�
 
 static char hist_url[MAX_HIST][URL_MAX];
 static int nhist;
+
+/* Кодировка тела страницы: 0 — UTF-8 (по умолчанию для современного веба),
+ * 1 — windows-1251. Определяется по Content-Type и <meta charset>, а без
+ * объявления остаётся UTF-8. */
+static int page_cp1251;
 
 /* ─── VGA-примитивы ──────────────────────────────────────────────────────── */
 
@@ -193,11 +227,12 @@ static void str_copy(char *dst, const char *src, int max) {
  *   width           = 74                     ширина текста, 40..ширина сетки-6
  *   user_agent      = VitaminOS-web/1.0      заголовок User-Agent
  *   accept          = text/html              заголовок Accept
+ *   accept_language = ru-RU,ru;q=0.9,en;q=0.8  Accept-Language; пусто = не шлём
  *   accept_encoding =                        пусто = заголовок не шлём
  *   default_port    = 80                     порт без схемы в адресе
- *   timeout_connect = 800                    тики PIT (100 Гц) = 8 с
- *   timeout_send    = 800
- *   timeout_recv    = 4000                   40 с
+ *   timeout_connect = 8000                   тики PIT (1000 Гц) = 8 с
+ *   timeout_send    = 8000
+ *   timeout_recv    = 40000                  40 с
  *   max_download    = 0                      байт; 0 = сколько влезет
  *   max_redirects   = 5
  *   history         = 12                     глубина «назад», 0..12
@@ -238,6 +273,7 @@ struct WebCfg {
     char start_url[URL_MAX];
     char user_agent[96];
     char accept[64];
+    char accept_language[64];
     char accept_encoding[48];
     int width;
     int default_port;
@@ -255,6 +291,8 @@ struct WebCfg {
     char key_quit;
     char key_back;
     char key_goto;
+    char key_save;
+    char save_dir[64];
 };
 
 static struct WebCfg cfg;
@@ -263,12 +301,15 @@ static void cfg_defaults(void) {
     cfg.start_url[0] = 0;
     str_copy(cfg.user_agent, "VitaminOS-web/1.0", sizeof(cfg.user_agent));
     str_copy(cfg.accept, "text/html", sizeof(cfg.accept));
+    str_copy(cfg.accept_language, "ru-RU,ru;q=0.9,en;q=0.8",
+             sizeof(cfg.accept_language));
     cfg.accept_encoding[0] = 0;
     cfg.width = default_text_w();
     cfg.default_port = 80;
-    cfg.timeout_connect = 800;
-    cfg.timeout_send = 800;
-    cfg.timeout_recv = 4000;
+    /* Тики PIT: 1000 Гц (см. scheduler::TICKS_PER_SEC), поэтому 8000 = 8 с. */
+    cfg.timeout_connect = 8000;
+    cfg.timeout_send = 8000;
+    cfg.timeout_recv = 40000;
     cfg.max_download = 0;
     cfg.max_redirects = 5;
     cfg.history = MAX_HIST;
@@ -280,6 +321,8 @@ static void cfg_defaults(void) {
     cfg.key_quit = 'q';
     cfg.key_back = 'h';
     cfg.key_goto = 'g';
+    cfg.key_save = 's';
+    cfg.save_dir[0] = 0;
 }
 
 /* Сравнение без учёта регистра: имена ключей в конфиге пишут как удобнее. */
@@ -356,16 +399,18 @@ static void cfg_apply(const char *key, const char *val) {
         str_copy(cfg.user_agent, val, sizeof(cfg.user_agent));
     else if (str_ieq(key, "accept"))
         str_copy(cfg.accept, val, sizeof(cfg.accept));
+    else if (str_ieq(key, "accept_language"))
+        str_copy(cfg.accept_language, val, sizeof(cfg.accept_language));
     else if (str_ieq(key, "accept_encoding"))
         str_copy(cfg.accept_encoding, val, sizeof(cfg.accept_encoding));
     else if (str_ieq(key, "default_port"))
         cfg.default_port = cfg_int(val, 1, 65535, cfg.default_port);
     else if (str_ieq(key, "timeout_connect"))
-        cfg.timeout_connect = cfg_int(val, 20, 60000, cfg.timeout_connect);
+        cfg.timeout_connect = cfg_int(val, 20, 600000, cfg.timeout_connect);
     else if (str_ieq(key, "timeout_send"))
-        cfg.timeout_send = cfg_int(val, 20, 60000, cfg.timeout_send);
+        cfg.timeout_send = cfg_int(val, 20, 600000, cfg.timeout_send);
     else if (str_ieq(key, "timeout_recv"))
-        cfg.timeout_recv = cfg_int(val, 20, 60000, cfg.timeout_recv);
+        cfg.timeout_recv = cfg_int(val, 20, 600000, cfg.timeout_recv);
     else if (str_ieq(key, "max_download"))
         cfg.max_download = cfg_int(val, 0, RX_CAP, cfg.max_download);
     else if (str_ieq(key, "max_redirects"))
@@ -388,6 +433,10 @@ static void cfg_apply(const char *key, const char *val) {
         cfg.key_back = cfg_char(val, cfg.key_back);
     else if (str_ieq(key, "key_goto"))
         cfg.key_goto = cfg_char(val, cfg.key_goto);
+    else if (str_ieq(key, "key_save"))
+        cfg.key_save = cfg_char(val, cfg.key_save);
+    else if (str_ieq(key, "save_dir"))
+        str_copy(cfg.save_dir, val, sizeof(cfg.save_dir));
     /* Неизвестный ключ молча пропускаем: конфиг переживает добавление
      * параметров в новую версию web, лишняя строка не должна ломать запуск. */
 }
@@ -590,7 +639,8 @@ static int parse_url(const char *in, char *host, int hostsz, char *path,
     if (in[i] == 0) {
         path[pn++] = '/';
     } else {
-        while (in[i] && pn < pathsz - 1)
+        /* Фрагмент (#section) — не часть запроса: сервер о нём не знает. */
+        while (in[i] && in[i] != '#' && pn < pathsz - 1)
             path[pn++] = in[i++];
     }
     path[pn] = 0;
@@ -624,51 +674,101 @@ static void url_scheme(const char *u, char *out, int outsz) {
     }
 }
 
-/* Разрешает href относительно текущего URL (cur_url) в абсолютный. */
+/* Обрезает пробелы по краям и фрагмент «#...»: фрагмент — это якорь внутри
+ * страницы, в запросе ему делать нечего. */
+static void clean_href(const char *in, char *out, int outsz) {
+    int i = 0, n = 0;
+    while (is_space_c((unsigned char)in[i]))
+        i++;
+    while (in[i] && in[i] != '#' && n < outsz - 1)
+        out[n++] = in[i++];
+    while (n > 0 && is_space_c((unsigned char)out[n - 1]))
+        n--;
+    out[n] = 0;
+}
+
+/* Схема known-протокола браузера. Остальные (mailto:, javascript:, data:,
+ * ftp:) страницами не являются — по ним не ходим. */
+static int scheme_web(const char *s, int len) {
+    return scheme_is(s, len, "http") || scheme_is(s, len, "https");
+}
+
+/* Разрешает href относительно текущего URL (cur_url) в абсолютный.
+ * Возвращает 0, если ссылка ведёт не на http(s)-страницу. */
 static void make_url(char *out, int outsz, const char *host, int port,
                      const char *path);
 static void make_url_sch(char *out, int outsz, const char *scheme,
                         const char *host, int port, const char *path);
 
-static void resolve_href(const char *href, char *out, int outsz) {
+static int resolve_href(const char *href, char *out, int outsz) {
+    char raw[URL_MAX];
     char base[HOST_MAX];
     char bpath[PATH_MAX];
     char sch[8];
     int bport;
+    clean_href(href, raw, sizeof(raw));
+    out[0] = 0;
+    if (!raw[0])
+        return 0;
     url_scheme(cur_url, sch, sizeof(sch));
     if (parse_url(cur_url, base, sizeof(base), bpath, sizeof(bpath), &bport) < 0) {
-        str_copy(out, href, outsz);
-        return;
-    }
-    /* Якорь. */
-    if (href[0] == '#') {
-        make_url_sch(out, outsz, sch, base, bport, bpath);
-        return;
+        str_copy(out, raw, outsz);
+        return 1;
     }
     /* Схема распознаётся по "://" — как в parse_url. */
-    for (int k = 0; k < 9 && href[k]; k++) {
-        if (href[k] == ':' && href[k + 1] == '/' && href[k + 2] == '/') {
-            str_copy(out, href, outsz);
-            return;
+    int sep = -1;
+    for (int k = 0; raw[k]; k++) {
+        if (raw[k] == ':' && raw[k + 1] == '/' && raw[k + 2] == '/') {
+            sep = k;
+            break;
         }
+        if (raw[k] == '/' || raw[k] == '?' || is_space_c((unsigned char)raw[k]))
+            break;
+    }
+    if (sep > 0) {
+        if (!scheme_web(raw, sep))
+            return 0;
+        str_copy(out, raw, outsz);
+        return 1;
+    }
+    /* Двоеточие без «//» — mailto:, javascript:, data:, tel: и подобное. */
+    for (int k = 0; raw[k]; k++) {
+        if (raw[k] == ':')
+            return 0;
+        if (raw[k] == '/' || raw[k] == '?' || is_space_c((unsigned char)raw[k]))
+            break;
     }
     /* //host/path -> протокол текущий. */
-    if (href[0] == '/' && href[1] == '/') {
+    if (raw[0] == '/' && raw[1] == '/') {
         const char *p = "://";
         int n = 0;
         for (const char *q = sch; *q && n < outsz - 1; q++)
             out[n++] = *q;
         for (; *p && n < outsz - 1; )
             out[n++] = *p++;
-        for (p = href + 2; *p && n < outsz - 1; )
+        for (p = raw + 2; *p && n < outsz - 1; )
             out[n++] = *p++;
         out[n] = 0;
-        return;
+        return 1;
+    }
+    /* «?query» заменяет только query базового URL, путь остаётся прежним. */
+    if (raw[0] == '?') {
+        char tmp[URL_MAX];
+        int q = 0, n = 0;
+        while (bpath[q] && bpath[q] != '?')
+            q++;
+        for (int k = 0; k < q && n < URL_MAX - 1; k++)
+            tmp[n++] = bpath[k];
+        for (int k = 0; raw[k] && n < URL_MAX - 1; k++)
+            tmp[n++] = raw[k];
+        tmp[n] = 0;
+        make_url_sch(out, outsz, sch, base, bport, tmp);
+        return 1;
     }
     /* Абсолютный путь — префиксуем хостом базового URL. */
-    if (href[0] == '/') {
-        make_url_sch(out, outsz, sch, base, bport, href);
-        return;
+    if (raw[0] == '/') {
+        make_url_sch(out, outsz, sch, base, bport, raw);
+        return 1;
     }
     /* Относительный: каталог базового пути + href. */
     char tmp[URL_MAX];
@@ -678,8 +778,8 @@ static void resolve_href(const char *href, char *out, int outsz) {
             last = k;
     for (int k = 0; k <= last && n < URL_MAX - 1; k++)
         tmp[n++] = bpath[k];
-    for (int k = 0; href[k] && n < URL_MAX - 1; k++)
-        tmp[n++] = href[k];
+    for (int k = 0; raw[k] && n < URL_MAX - 1; k++)
+        tmp[n++] = raw[k];
     tmp[n] = 0;
 
     /* Схлопываем «.», «..» и «//»; результат всегда с ведущим «/». */
@@ -715,6 +815,7 @@ static void resolve_href(const char *href, char *out, int outsz) {
         norm[m++] = '/'; /* каталог: сохраняем завершающий «/» */
     norm[m < URL_MAX ? m : URL_MAX - 1] = 0;
     make_url_sch(out, outsz, sch, base, bport, norm);
+    return 1;
 }
 
 static void make_url(char *out, int outsz, const char *host, int port,
@@ -833,6 +934,26 @@ static int find_header(int from, int len, const char *name, char *out,
     return 0;
 }
 
+/* Ищет ASCII-подстроку без учёта регистра в буфере. */
+static int mem_has_ci(const unsigned char *hay, int len, const char *needle) {
+    int nl = str_len(needle);
+    for (int i = 0; i + nl <= len; i++) {
+        int ok = 1;
+        for (int k = 0; k < nl; k++) {
+            char a = (char)hay[i + k];
+            if (a >= 'A' && a <= 'Z')
+                a = (char)(a + 32);
+            if (a != needle[k]) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok)
+            return 1;
+    }
+    return 0;
+}
+
 /* Один обмен: connect -> GET -> recv до EOF. Возвращает 1 или 0. */
 /* ─── TLS-транспорт над ABI net_* ───────────────────────────────────────── */
 
@@ -947,10 +1068,12 @@ static int http_get(const char *host, int port, const char *path,
         if (sc == 3) /* Established */ break;
         if (sc == 6 || sc < 0) {
             str_copy(errmsg, "connection refused/failed", errsz);
+            abi_close();
             return 0;
         }
         if (abi_ticks() > deadline) {
             str_copy(errmsg, "connect timeout", errsz);
+            abi_close();
             return 0;
         }
         abi_sleep(abi_ticks() + 2);
@@ -970,17 +1093,29 @@ static int http_get(const char *host, int port, const char *path,
         }
     }
 
-    char req[1024];
+    char req[1536];
     int rr = 0;
     const char *m = "GET ";
     while (*m)
         req[rr++] = *m++;
-    for (const char *pp = path; *pp; )
-        req[rr++] = *pp++;
+    /* Путь кодируем: пробел и не-ASCII в строке запроса недопустимы —
+     * сервер разбирал «GET /spaced path.html» как другой запрос. */
+    static const char hexd[] = "0123456789ABCDEF";
+    for (const char *pp = path; *pp && rr < (int)sizeof(req) - 8; pp++) {
+        unsigned char c = (unsigned char)*pp;
+        if (c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' ||
+            c == '`') {
+            req[rr++] = '%';
+            req[rr++] = hexd[c >> 4];
+            req[rr++] = hexd[c & 15];
+        } else {
+            req[rr++] = (char)c;
+        }
+    }
     m = " HTTP/1.0\r\nHost: ";
     while (*m)
         req[rr++] = *m++;
-    for (const char *hh = host; *hh; )
+    for (const char *hh = host; *hh && rr < (int)sizeof(req) - 2; )
         req[rr++] = *hh++;
     /* Порт в Host пишем, когда он не дефолтный для СХЕМЫ (не для конфига):
      * сервер отличает virtual host по «host:port», и молчаливый 8080 здесь
@@ -1010,6 +1145,14 @@ static int http_get(const char *host, int port, const char *path,
         req[rr++] = *m++;
     for (const char *u = cfg.accept; *u && rr < (int)sizeof(req) - 2; )
         req[rr++] = *u++;
+    if (cfg.accept_language[0]) {
+        m = "\r\nAccept-Language: ";
+        while (*m)
+            req[rr++] = *m++;
+        for (const char *u = cfg.accept_language;
+             *u && rr < (int)sizeof(req) - 2; )
+            req[rr++] = *u++;
+    }
     if (cfg.accept_encoding[0]) {
         m = "\r\nAccept-Encoding: ";
         while (*m)
@@ -1040,6 +1183,7 @@ static int http_get(const char *host, int port, const char *path,
         }
     } else if (net_send_all(req, (unsigned int)rr) < 0) {
         str_copy(errmsg, "send failed", errsz);
+        abi_close();
         return 0;
     }
 
@@ -1072,6 +1216,7 @@ static int http_get(const char *host, int port, const char *path,
                 break;
             if (n == NET_ERR) {
                 str_copy(errmsg, "connection reset", errsz);
+                abi_close();
                 return 0;
             }
             if (abi_ticks() > deadline) {
@@ -1079,6 +1224,7 @@ static int http_get(const char *host, int port, const char *path,
                 if (rx_total > 0)
                     break;
                 str_copy(errmsg, "receive timeout", errsz);
+                abi_close();
                 return 0;
             }
             abi_sleep(abi_ticks() + 2);
@@ -1113,6 +1259,14 @@ static int parse_response(char *status, int statsz, char *location,
         if (status[i] == '\n' || status[i] == '\r')
             status[i] = 0;
     find_header(0, hdr_end, "location", location, locsz);
+
+    /* Кодировку тела обычно объявляет Content-Type. windows-1251 — самый
+     * частый случай среди русских сайтов, которые ещё не перешли на UTF-8. */
+    page_cp1251 = 0;
+    char ct[96];
+    if (find_header(0, hdr_end, "content-type", ct, sizeof(ct)) &&
+        mem_has_ci((const unsigned char *)ct, str_len(ct), "1251"))
+        page_cp1251 = 1;
 
     char te[64];
     int chunked = find_header(0, hdr_end, "transfer-encoding", te, sizeof(te));
@@ -1287,12 +1441,35 @@ static void line_put_num(int v) {
         line_put(b[--n]);
 }
 
+/* Unicode -> байт кодовой страницы экрана. Та же CP1251, что у ядра
+ * (src/vga.rs) и установщика: кириллица занимает 0xC0..0xFF, Ё/ё — 0xA8/0xB8.
+ * 0 — символ в страницу не помещается. */
+static unsigned char cp1251_byte(unsigned int cp) {
+    if (cp < 0x80)
+        return (unsigned char)cp;
+    if (cp == 0x0401)
+        return 0xA8; /* Ё */
+    if (cp == 0x0451)
+        return 0xB8; /* ё */
+    if (cp >= 0x0410 && cp <= 0x042F)
+        return (unsigned char)(cp - 0x0410 + 0xC0); /* А..Я */
+    if (cp >= 0x0430 && cp <= 0x044F)
+        return (unsigned char)(cp - 0x0430 + 0xE0); /* а..я */
+    if (cp == 0x2116)
+        return 0xB9; /* № */
+    if (cp >= 0xA0 && cp <= 0xFF)
+        return (unsigned char)cp; /* Latin-1: знаки препинания и валюта */
+    return 0;
+}
+
 static void push_ch(unsigned char c) {
     if (pre_mode) {
         line_put((char)c);
         return;
     }
-    if (c >= 0x20 && c < 0x7F && wl < 79)
+    /* Байты CP1251 — обычные буквы: ширина строки по-прежнему в клетках,
+     * потому что одна буква занимает ровно один байт. */
+    if (c >= 0x20 && c != 0x7F && wl < 79)
         word[wl++] = (char)c;
 }
 
@@ -1337,54 +1514,130 @@ static void finish_link(void) {
     open_link = -1;
 }
 
+static int decode_entity(const unsigned char *b, int i, int n, char *out,
+                         int *outn, int *consumed);
+
+/* Сущности в href — обычное дело: «?a=1&amp;b=2» без декодирования уходило
+ * на сервер с литеральным «&amp;». */
+static int decode_entities(const char *in, char *out, int outsz) {
+    const unsigned char *b = (const unsigned char *)in;
+    int n = str_len(in), i = 0, o = 0;
+    while (i < n && o < outsz - 1) {
+        if (b[i] == '&') {
+            char ent[8];
+            int en = 0, used = 0;
+            if (decode_entity(b, i, n, ent, &en, &used) && used > 0) {
+                for (int k = 0; k < en && o < outsz - 1; k++)
+                    out[o++] = ent[k];
+                i += used;
+                continue;
+            }
+        }
+        out[o++] = in[i++];
+    }
+    out[o] = 0;
+    return o;
+}
+
+/* «#якорь» из href. Пустая строка — фрагмента нет. */
+static void href_frag(const char *h, char *out, int outsz) {
+    int n = 0, o = 0;
+    out[0] = 0;
+    while (h[n] && h[n] != '#')
+        n++;
+    if (h[n] != '#')
+        return;
+    n++;
+    while (h[n] && o < outsz - 1)
+        out[o++] = h[n++];
+    out[o] = 0;
+}
+
 static int add_link(const char *href) {
+    char decoded[URL_MAX];
+    char frag[64];
     if (nlinks >= MAX_LINKS || !href || !href[0])
         return -1;
+    decode_entities(href, decoded, sizeof(decoded));
+    if (!decoded[0])
+        return -1;
+    href_frag(decoded, frag, sizeof(frag));
     char abs[URL_MAX];
-    resolve_href(href, abs, sizeof(abs));
+    if (!resolve_href(decoded, abs, sizeof(abs))) {
+        /* «#section» — переход внутри текущей страницы: resolve_href
+         * отбрасывает фрагмент и получает пустой адрес. */
+        char raw[URL_MAX];
+        clean_href(decoded, raw, sizeof(raw));
+        if (!raw[0] && frag[0])
+            str_copy(abs, cur_url, sizeof(abs));
+        else
+            return -1; /* mailto:, javascript: и прочее — не страницы */
+    }
     links[nlinks].line = cur;
     links[nlinks].col_mark = -1;
     str_copy(links[nlinks].href, abs, HREF_MAX);
+    str_copy(links[nlinks].frag, frag, sizeof(links[nlinks].frag));
     nlinks++;
     return nlinks - 1;
 }
 
-/* Значение атрибута name внутри тега tag[0..taglen). */
+/* Значение атрибута name внутри тега tag[0..taglen). Атрибуты разбираются
+ * по границам: поиск подстроки находил «href» внутри «data-href» и брал
+ * чужое значение. Кавычки, пробелы и переводы строк внутри тега — норма. */
 static int attr_value(const unsigned char *tag, int taglen, const char *name,
                       char *out, int outsz) {
     int nl = str_len(name);
-    for (int i = 0; i + nl < taglen; i++) {
-        int ok = 1;
-        for (int k = 0; k < nl; k++) {
-            char a = (char)tag[i + k];
+    int i = 0;
+    while (i < taglen) {
+        while (i < taglen && is_space_c(tag[i]))
+            i++;
+        if (i >= taglen)
+            break;
+        int ns = i;
+        while (i < taglen && !is_space_c(tag[i]) && tag[i] != '=')
+            i++;
+        int ne = i;
+        int matched = (ne - ns == nl);
+        for (int k = 0; matched && k < nl; k++) {
+            char a = (char)tag[ns + k];
             if (a >= 'A' && a <= 'Z')
                 a = (char)(a + 32);
-            if (a != name[k]) {
-                ok = 0;
-                break;
+            if (a != name[k])
+                matched = 0;
+        }
+        while (i < taglen && is_space_c(tag[i]))
+            i++;
+        if (i >= taglen || tag[i] != '=') {
+            if (matched) {
+                out[0] = 0;
+                return 0;
+            }
+            continue;
+        }
+        i++;
+        while (i < taglen && is_space_c(tag[i]))
+            i++;
+        int n = 0;
+        if (i < taglen && (tag[i] == '"' || tag[i] == '\'')) {
+            char q = (char)tag[i++];
+            while (i < taglen && tag[i] != q) {
+                if (matched && n < outsz - 1)
+                    out[n++] = (char)tag[i];
+                i++;
+            }
+            if (i < taglen)
+                i++; /* закрывающая кавычка */
+        } else {
+            while (i < taglen && !is_space_c(tag[i]) && tag[i] != '>') {
+                if (matched && n < outsz - 1)
+                    out[n++] = (char)tag[i];
+                i++;
             }
         }
-        if (!ok)
-            continue;
-        int j = i + nl;
-        while (j < taglen && (tag[j] == ' ' || tag[j] == '=' || tag[j] == '\t'))
-            j++;
-        if (j >= taglen)
-            break;
-        if (tag[j] == '"' || tag[j] == '\'') {
-            char q = (char)tag[j];
-            j++;
-            int n = 0;
-            while (j < taglen && tag[j] != q && n < outsz - 1)
-                out[n++] = (char)tag[j++];
+        if (matched) {
             out[n] = 0;
             return n;
         }
-        int n = 0;
-        while (j < taglen && tag[j] != ' ' && tag[j] != '>' && n < outsz - 1)
-            out[n++] = (char)tag[j++];
-        out[n] = 0;
-        return n;
     }
     out[0] = 0;
     return 0;
@@ -1480,10 +1733,10 @@ static int decode_entity(const unsigned char *b, int i, int n, char *out,
             out[(*outn)++] = '.';
         } else if (v == 0x00B7)
             out[(*outn)++] = '*';
-        else if (v >= 0x20 && v < 0x7F)
-            out[(*outn)++] = (char)v;
-        else
-            out[(*outn)++] = ' '; /* неизобразимое — пробел вместо склейки */
+        else {
+            unsigned char b = cp1251_byte((unsigned int)v);
+            out[(*outn)++] = b ? (char)b : ' ';
+        }
         return 1;
     }
     static const struct {
@@ -1530,6 +1783,35 @@ static int decode_entity(const unsigned char *b, int i, int n, char *out,
  * rxbuf до того, как декодер chunked перезапишет его с начала. */
 static char hdr_text[2048];
 
+/* Объявлена ли в <meta charset=...> кодировка windows-1251. Смотрим только
+ * начало тела: мета по стандарту должна стоять в первых килобайтах. */
+static int declares_cp1251(const unsigned char *b, int n) {
+    for (int i = 0; i + 7 <= n; i++) {
+        if (!mem_has_ci(b + i, 7, "charset"))
+            continue;
+        int j = i + 7;
+        while (j < n && (b[j] == ' ' || b[j] == '\t' ||
+                         b[j] == '\r' || b[j] == '\n'))
+            j++;
+        if (j < n && b[j] == '=')
+            j++;
+        while (j < n && (b[j] == ' ' || b[j] == '\t' ||
+                         b[j] == '\r' || b[j] == '\n'))
+            j++;
+        if (j < n && (b[j] == '"' || b[j] == '\''))
+            j++;
+        int k = j;
+        while (k < n && k - j < 32 && b[k] != '"' && b[k] != '\'' &&
+               b[k] != '>' && b[k] != ';' && b[k] != ' ' && b[k] != '\t' &&
+               b[k] != '\r' && b[k] != '\n')
+            k++;
+        if (mem_has_ci(b + j, k - j, "1251"))
+            return 1;
+        i += 6;
+    }
+    return 0;
+}
+
 static void build_page(int body_start) {
     wl = 0;
     cur = 0;
@@ -1546,6 +1828,18 @@ static void build_page(int body_start) {
     col = 0;
     apply_indent();
     nlinks = 0;
+    nanchors = 0;
+
+    /* Если Content-Type кодировку не назвал, смотрим <meta charset> в начале
+     * тела. Иначе windows-1251 страница превратилась бы в «РРѕРґРµР»». */
+    if (!page_cp1251) {
+        int scan = body_start + 2048;
+        if (scan > rx_total)
+            scan = rx_total;
+        if (scan > body_start)
+            page_cp1251 = declares_cp1251(rxbuf + body_start,
+                                          scan - body_start);
+    }
 
     /* show_headers: печатаем строку статуса и заголовки как обычный текст
      * документа — они участвуют в нумерации строк и скролле, как в lynx. */
@@ -1794,6 +2088,23 @@ static void build_page(int body_start) {
                      * разберёт его как обычный тег (иначе '<' теряется). */
                     continue;
                 }
+                /* Якоря: id у любого элемента, name у <a>. Запоминаем уже
+                 * после обработки тега — cur указывает на строку содержимого,
+                 * а не на пустую строку перед блоком. */
+                if (!closing && nanchors < MAX_ANCHORS) {
+                    char aname[48];
+                    int have = attr_value(tag, taglen, "id", aname,
+                                          sizeof(aname));
+                    if (!have && tag_is(name, nl, "a"))
+                        have = attr_value(tag, taglen, "name", aname,
+                                          sizeof(aname));
+                    if (have && aname[0]) {
+                        str_copy(anchors[nanchors].name, aname,
+                                 sizeof(anchors[nanchors].name));
+                        anchors[nanchors].line = cur;
+                        nanchors++;
+                    }
+                }
             }
             i = (end < rx_total ? end + 1 : rx_total);
             continue;
@@ -1829,21 +2140,42 @@ static void build_page(int body_start) {
             i++;
             continue;
         }
-        if (c >= 0x80) { /* UTF-8: общие знаки -> ASCII, остальное -> пробел */
+        if (c >= 0x80) {
+            /* windows-1251: каждый байт уже буква кодовой страницы экрана. */
+            if (page_cp1251) {
+                push_ch(c == 0xA0 ? ' ' : c);
+                i++;
+                continue;
+            }
             int cp = -1, len = 1;
-            if ((c & 0xE0) == 0xC0 && i + 1 < rx_total) {
+            if ((c & 0xE0) == 0xC0 && i + 1 < rx_total &&
+                (rxbuf[i + 1] & 0xC0) == 0x80) {
                 cp = ((c & 0x1F) << 6) | (rxbuf[i + 1] & 0x3F);
                 len = 2;
-            } else if ((c & 0xF0) == 0xE0 && i + 2 < rx_total) {
+            } else if ((c & 0xF0) == 0xE0 && i + 2 < rx_total &&
+                       (rxbuf[i + 1] & 0xC0) == 0x80 &&
+                       (rxbuf[i + 2] & 0xC0) == 0x80) {
                 cp = ((c & 0x0F) << 12) | ((rxbuf[i + 1] & 0x3F) << 6) |
                      (rxbuf[i + 2] & 0x3F);
                 len = 3;
-            } else if ((c & 0xF8) == 0xF0 && i + 3 < rx_total) {
+            } else if ((c & 0xF8) == 0xF0 && i + 3 < rx_total &&
+                       (rxbuf[i + 1] & 0xC0) == 0x80 &&
+                       (rxbuf[i + 2] & 0xC0) == 0x80 &&
+                       (rxbuf[i + 3] & 0xC0) == 0x80) {
                 cp = ((c & 0x07) << 18) | ((rxbuf[i + 1] & 0x3F) << 12) |
                      ((rxbuf[i + 2] & 0x3F) << 6) | (rxbuf[i + 3] & 0x3F);
                 len = 4;
             }
-            if (cp == 0x2018 || cp == 0x2019)
+            if (cp < 0) {
+                /* Не UTF-8 — значит, страница всё-таки в CP1251 без
+                 * объявления кодировки. Печатаем байт как букву. */
+                push_ch(c);
+                i++;
+                continue;
+            }
+            if (cp == 0x00A0)
+                push_ch(' ');
+            else if (cp == 0x2018 || cp == 0x2019)
                 push_ch('\'');
             else if (cp == 0x201C || cp == 0x201D)
                 push_ch('"');
@@ -1853,8 +2185,12 @@ static void build_page(int body_start) {
                 push_ch('.');
                 push_ch('.');
                 push_ch('.');
-            } else
-                push_ch(' ');
+            } else {
+                unsigned char b = cp1251_byte((unsigned int)cp);
+                /* Неизобразимое (emoji и прочий Unicode) — пробел: '?' в
+                 * русском тексте выглядел бы как ошибка кодировки. */
+                push_ch(b ? b : ' ');
+            }
             i += len;
             continue;
         }
@@ -1989,6 +2325,34 @@ static void ensure_link_visible(int top) {
     draw_screen(top);
 }
 
+static int anchor_line(const char *name) {
+    if (!name || !name[0])
+        return -1;
+    for (int i = 0; i < nanchors; i++)
+        if (str_ieq(anchors[i].name, name))
+            return anchors[i].line;
+    return -1;
+}
+
+/* Прокрутка к якорю. Возвращает новый верх экрана. */
+static int jump_to_anchor(const char *name, int top) {
+    int l = anchor_line(name);
+    if (l < 0) {
+        draw_screen(top);
+        draw_status(top, (name && name[0]) ? "anchor not found" : NULL);
+        return top;
+    }
+    top = l;
+    if (top > nlines - view_h())
+        top = nlines - view_h();
+    if (top < 0)
+        top = 0;
+    cur_link = -1;
+    draw_screen(top);
+    draw_status(top, NULL);
+    return top;
+}
+
 static int next_link(int top, int dir) {
     if (nlinks == 0)
         return -1;
@@ -2011,15 +2375,29 @@ static int next_link(int top, int dir) {
     return best;
 }
 
-/* ─── Ввод строки (для goto) ─────────────────────────────────────────────── */
+/* ─── Ввод строки (для goto и сохранения) ─────────────────────────────────── */
 
-static int prompt_line(const char *prompt, char *out, int outsz) {
+/* initial — начальное значение (для Save as: это имя из URL); Enter с
+ * неизменённым значением принимает его. */
+static int prompt_line(const char *prompt, const char *initial,
+                       char *out, int outsz) {
     int row = (int)g_screen_h - 1;
     fill_row(row, att(0x1F));
     int c = 0;
     c = put_str(row, c, prompt, att(0x1F));
     int n = 0;
-    out[0] = 0;
+    if (initial) {
+        /* initial может быть тем же буфером, что и out (Save as:),
+         * поэтому очищать out ДО копирования нельзя. */
+        while (initial[n] && n < outsz - 2) {
+            out[n] = initial[n];
+            put_ch(row, c++, out[n], att(0x1F));
+            n++;
+        }
+        out[n] = 0;
+    } else {
+        out[0] = 0;
+    }
     while (1) {
         int sc = wait_key();
         if (sc == SC_ENTER) {
@@ -2049,6 +2427,92 @@ static int prompt_line(const char *prompt, char *out, int outsz) {
             put_ch(row, c++, ch, att(0x1F));
         }
     }
+}
+
+/* ─── Сохранение страницы/файла на диск ──────────────────────────────────── */
+
+/* Имя по умолчанию — последний компонент пути URL, как у wget. */
+static void save_default_name(const char *url, char *out, int outsz) {
+    int last = -1;
+    for (int i = 0; url[i]; i++)
+        if (url[i] == '/')
+            last = i;
+    const char *base = url + last + 1;
+    int n = 0;
+    while (base[n] && base[n] != '?' && base[n] != '#' && n < outsz - 1) {
+        out[n] = base[n];
+        n++;
+    }
+    if (n == 0) {
+        str_copy(out, "index.html", outsz);
+        return;
+    }
+    out[n] = 0;
+}
+
+/* Пишет тело кусками по 64 КиБ: первый вызов создаёт/перезаписывает файл,
+ * остальные дозаписывают в конец через vfs_append. */
+static int save_file_chunks(const char *path, const unsigned char *data, int len) {
+    int off = 0;
+    do {
+        int chunk = len - off;
+        if (chunk > 65536)
+            chunk = 65536;
+        int r = (off == 0) ? abi_vwrite(path, data + off, chunk)
+                           : abi_vappend(path, data + off, chunk);
+        if (r < 0)
+            return -1;
+        off += chunk;
+    } while (off < len);
+    return 0;
+}
+
+/* Пишет тело ответа (уже разжатое, если chunked) на диск.
+ * Возвращает число байт либо -1 при ошибке; msg — строка для статус-бара. */
+static int save_page(const char *url, char *msg, int msgsz) {
+    char name[160];
+    save_default_name(url, name, sizeof(name));
+    if (!prompt_line("Save as: ", name, name, sizeof(name))) {
+        str_copy(msg, "save cancelled", msgsz);
+        return -1;
+    }
+    if (!name[0])
+        save_default_name(url, name, sizeof(name));
+
+    char path[256];
+    int n = 0;
+    if (cfg.save_dir[0]) {
+        for (const char *p = cfg.save_dir; *p && n < (int)sizeof(path) - 1; )
+            path[n++] = *p++;
+        if (n > 0 && path[n - 1] != '/')
+            path[n++] = '/';
+    }
+    for (const char *p = name; *p && n < (int)sizeof(path) - 1; )
+        path[n++] = *p++;
+    path[n] = 0;
+
+    int len = page_body_len < 0 ? 0 : page_body_len;
+    if (save_file_chunks(path, rxbuf + page_body_off, len) < 0) {
+        str_copy(msg, "save failed", msgsz);
+        return -1;
+    }
+
+    char nb[12];
+    int nn = 0, v = len;
+    if (v == 0)
+        nb[nn++] = '0';
+    while (v > 0) {
+        nb[nn++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    int p = 0;
+    const char *s = "saved ";
+    while (*s && p < msgsz - 1) msg[p++] = *s++;
+    while (nn > 0 && p < msgsz - 1) msg[p++] = nb[--nn];
+    s = " bytes";
+    while (*s && p < msgsz - 1) msg[p++] = *s++;
+    msg[p] = 0;
+    return len;
 }
 
 /* ─── Загрузка страницы (с редиректами) ──────────────────────────────────── */
@@ -2083,6 +2547,10 @@ static int fetch(char *url, char *status, int statsz) {
         }
         char st[80], loc[URL_MAX];
         int body = parse_response(st, sizeof(st), loc, sizeof(loc));
+        /* Запоминаем границы тела для сохранения: build_page только читает
+         * rxbuf, поэтому исходные байты остаются нетронутыми. */
+        page_body_off = body;
+        page_body_len = rx_total - body;
         str_copy(status, st, statsz);
         /* Копируем заголовки, пока они ещё в rxbuf: дальше декодер chunked
          * сдвинет тело в начало и сотрёт их. */
@@ -2098,7 +2566,10 @@ static int fetch(char *url, char *status, int statsz) {
         /* 3xx с Location -> следующий хоп. */
         if (st[9] == '3' && loc[0]) {
             char next[URL_MAX];
-            resolve_href(loc, next, sizeof(next));
+            if (!resolve_href(loc, next, sizeof(next))) {
+                str_copy(status, "bad redirect", statsz);
+                return 0;
+            }
             str_copy(url, next, URL_MAX);
             continue;
         }
@@ -2136,9 +2607,10 @@ static void print_help(unsigned int vga_offset) {
         "  width           ширина текста, 40..74",
         "  user_agent      заголовок User-Agent",
         "  accept          заголовок Accept",
+        "  accept_language Accept-Language; пусто = не слать",
         "  accept_encoding Accept-Encoding; пусто = не слать",
         "  default_port    порт, если в адресе схемы нет",
-        "  timeout_connect / timeout_send / timeout_recv  тики PIT, 100 Гц",
+        "  timeout_connect / timeout_send / timeout_recv  тики PIT, 1000 Гц",
         "  max_download    предел загрузки, байт; 0 = без предела",
         "  max_redirects   сколько редиректов подряд",
         "  history         глубина «назад», 0..12",
@@ -2148,10 +2620,13 @@ static void print_help(unsigned int vga_offset) {
         "  show_headers    печатать заголовки ответа",
         "  color           off = монохром",
         "  key_quit / key_back / key_goto  выход / назад / ввод адреса",
+        "  key_save   клавиша сохранения файла (по умолчанию s)",
+        "  save_dir   каталог для сохранения (пусто = текущий)",
         "",
         "клавиши: стрелки скроллят, PgUp/PgDn/Home/End - экран,",
         "  <-/-> и TAB - ссылка, Enter или номер - открыть,",
-        "  key_goto - адрес, key_back - история, key_quit - выход",
+        "  key_goto - адрес, key_back - история, key_quit - выход,",
+        "  key_save - сохранить тело страницы/файла на диск",
     };
     int r = (int)(vga_offset / (g_screen_w * 2));
     if (r < 0 || r > (int)g_screen_h - 1)
@@ -2264,13 +2739,13 @@ void _start(unsigned long argc, char **argv, unsigned int vga_offset) {
 
     while (1) {
         int sc = wait_key();
-        char msg[64];
+        char msg[96];
         msg[0] = 0;
         /* Буквы сравниваем как символы, а не как скан-коды: key_quit/
-         * key_back/key_goto в конфиге заданы буквами. */
+         * key_back/key_goto/key_save в конфиге заданы буквами. */
         char kc = sc_to_char(sc, shift_down);
         int is_cfg_key = (kc == cfg.key_quit || kc == cfg.key_back ||
-                          kc == cfg.key_goto);
+                          kc == cfg.key_goto || kc == cfg.key_save);
 
         /* Цифра — накапливаем номер ссылки. Скан-коды 0x02..0x0B = «1»..«0». */
         if (sc >= 0x02 && sc <= 0x0B) {
@@ -2326,10 +2801,18 @@ void _start(unsigned long argc, char **argv, unsigned int vga_offset) {
             }
             numbuf = 0;
             if (target >= 0) {
+                char next[URL_MAX];
+                char frag[64];
+                str_copy(next, links[target].href, URL_MAX);
+                str_copy(frag, links[target].frag, sizeof(frag));
+                /* Ссылка на эту же страницу: «#section» — только прокрутка,
+                 * без запроса к серверу. */
+                if (str_ieq(next, cur_url)) {
+                    top = jump_to_anchor(frag, top);
+                    continue;
+                }
                 if (nhist < cfg.history)
                     str_copy(hist_url[nhist++], cur_url, URL_MAX);
-                char next[URL_MAX];
-                str_copy(next, links[target].href, URL_MAX);
                 str_copy(cur_url, next, sizeof(cur_url));
                 str_copy(url, next, sizeof(url));
                 for (int r = 0; r < (int)g_screen_h; r++)
@@ -2337,6 +2820,7 @@ void _start(unsigned long argc, char **argv, unsigned int vga_offset) {
                 put_str(0, 0, "Loading ", att(0x0B));
                 put_str(0, 8, cur_url, att(0x0B));
                 if (!fetch(url, status, sizeof(status))) {
+                    frag[0] = 0; /* якорь с недоступной страницы не просим */
                     fill_row(0, att(0x0F));
                     put_str(0, 0, "web: ", att(0x0F));
                     put_str(0, 5, status, att(0x0F));
@@ -2360,8 +2844,14 @@ void _start(unsigned long argc, char **argv, unsigned int vga_offset) {
                 }
                 top = 0;
                 cur_link = -1;
-                draw_screen(0);
-                draw_status(0, NULL);
+                /* build_page пересобрал таблицу ссылок и якорей —
+                 * фрагмент сохранён в локальном буфере заранее. */
+                if (frag[0])
+                    top = jump_to_anchor(frag, 0);
+                else {
+                    draw_screen(0);
+                    draw_status(0, NULL);
+                }
                 continue;
             }
             draw_status(top, NULL);
@@ -2399,10 +2889,12 @@ void _start(unsigned long argc, char **argv, unsigned int vga_offset) {
         /* key_goto (по умолчанию g) — «го»: ввод адреса. */
         if (kc == cfg.key_goto) {
             char buf[URL_MAX];
-            if (prompt_line("Go to: ", buf, sizeof(buf))) {
+            if (prompt_line("Go to: ", "", buf, sizeof(buf))) {
                 char h2[HOST_MAX], p2[PATH_MAX], s2[8];
                 int p2n;
                 if (parse_url(buf, h2, sizeof(h2), p2, sizeof(p2), &p2n) == 0) {
+                    char gfrag[64];
+                    href_frag(buf, gfrag, sizeof(gfrag));
                     if (nhist < cfg.history)
                         str_copy(hist_url[nhist++], cur_url, URL_MAX);
                     char next[URL_MAX];
@@ -2424,13 +2916,26 @@ void _start(unsigned long argc, char **argv, unsigned int vga_offset) {
                     }
                     top = 0;
                     cur_link = -1;
-                    draw_screen(0);
-                    draw_status(0, NULL);
+                    if (gfrag[0])
+                        top = jump_to_anchor(gfrag, 0);
+                    else {
+                        draw_screen(0);
+                        draw_status(0, NULL);
+                    }
                     continue;
                 }
             }
             draw_screen(top);
             draw_status(top, NULL);
+            continue;
+        }
+
+        /* key_save (по умолчанию s) — записать тело текущей страницы/файла
+         * на диск. Имя предлагается из URL, его можно изменить в промпте. */
+        if (kc == cfg.key_save) {
+            save_page(cur_url, msg, sizeof(msg));
+            draw_screen(top);
+            draw_status(top, msg);
             continue;
         }
 

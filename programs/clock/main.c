@@ -9,7 +9,7 @@
  *
  * Режимы (различаются по vga_offset, который ядро передаёт в _start):
  *   - фоновая задача (init-служба `clock bin` из /etc/rc.conf либо `bg clock`,
- *     vga_offset == 0): использует многозадачность — раз в 100 тиков просыпается
+ *     vga_offset == 0): использует многозадачность — раз в секунду просыпается
  *     по таймеру и дописывает "clock N YYYY-MM-DD HH:MM:SS" в /tmp/clock.log;
  *   - команда (`clock` / `run clock`, vga_offset > 0): один раз печатает время
  *     в VGA с позиции vga_offset и кладёт курсор в EXIT_ROW/EXIT_COL.
@@ -47,6 +47,9 @@
 #define TZ_CONFIG   "/etc/timezone"
 #define SET_STATE   "/var/clock_set"
 #define SECS_PER_DAY 86400
+
+/* Тиков PIT в секунде (см. scheduler::TICKS_PER_SEC в src/scheduler.rs). */
+#define TICKS_PER_SEC   1000ULL
 
 typedef unsigned long long (*ticks_fn)(void);
 typedef void (*hlt_fn)(void);
@@ -378,14 +381,14 @@ static void append_line(const char *path, const char *line) {
     abi_write(path, buf, len);
 }
 
-/* Фоновая задача: раз в 100 тиков (1 сек) пишет текущее время в /tmp/clock.log.
+/* Фоновая задача: раз в секунду пишет текущее время в /tmp/clock.log.
  * Спит блокирующим sleep-сисколом, поэтому не съедает кванты планировщика. */
 static void daemon_mode(void) {
     ensure_config();
     unsigned long long entry = 0;
     unsigned long long target = abi_ticks();
     for (;;) {
-        target += 100;
+        target += TICKS_PER_SEC;
         abi_sleep(target);
         entry++;
 

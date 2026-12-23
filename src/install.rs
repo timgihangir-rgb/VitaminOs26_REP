@@ -14,14 +14,10 @@
 // поэтому порядок всегда такой: читаем с live -> select(target) -> пишем ->
 // select(live).
 
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::string::String;
 
 use crate::blockdev::{self, DeviceId, BLOCK_SIZE, SECTORS_PER_BLOCK};
-use crate::keyboard::{self, Key};
 use crate::part::{self, Entry, ENTRY_COUNT, TYPE_VITAFS};
-use crate::vga::{COLOR_LIGHT_CYAN, COLOR_LIGHT_GREEN, COLOR_LIGHT_RED, COLOR_WHITE, Writer};
 use crate::vfs::Vfs;
 
 const STAGE2_LBA: u32 = 1;
@@ -37,8 +33,8 @@ static STAGE2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stage2.bin"));
 /// цепочке вызовов нежелательны.
 static mut COPY_BUF: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
 
-/// Диагностика установщика в COM1: на экране меню, а ход установки виден
-/// в serial (и при отладке в QEMU).
+/// Диагностика установщика в COM1: меню рисует /bin/installer, а ход
+/// установки виден в serial (и при отладке в QEMU).
 fn ser(msg: &str) {
     crate::vga::serial_write_atomic("[I] ");
     crate::vga::serial_write_atomic(msg);
@@ -222,135 +218,8 @@ pub fn install_to(
     Ok(())
 }
 
-// ─── Интерактивный интерфейс ─────────
-
-struct Menu {
-    /// Индексы дисков-кандидатов (все, кроме активного) + имена.
-    disks: Vec<(DeviceId, String)>,
-    programs: Vec<String>,
-    keep: Vec<bool>,
-}
-
-fn draw(writer: &mut Writer, menu: &Menu, disk_idx: usize, prog_idx: usize, focus: usize) {
-    writer.clear_screen();
-    writer.set_color(COLOR_LIGHT_GREEN);
-    writer.write_string("VitaminOS26 Installer\n");
-    writer.set_color(COLOR_WHITE);
-    writer.write_string("Установка системы на выбранный диск. Ctrl+C не прерывает.\n\n");
-
-    writer.set_color(if focus == 0 { COLOR_LIGHT_CYAN } else { COLOR_WHITE });
-    writer.write_string("  Целевой диск (Tab/стрелки):\n");
-    for (i, (_, name)) in menu.disks.iter().enumerate() {
-        let mark = if i == disk_idx { ">" } else { " " };
-        writer.write_string(&alloc::format!("   {} {}\n", mark, name));
-    }
-
-    writer.set_color(if focus == 1 { COLOR_LIGHT_CYAN } else { COLOR_WHITE });
-    writer.write_string("\n  Программы в /bin (Space - вкл/выкл):\n");
-    let per_col = 12usize;
-    let cols = 3usize;
-    for row in 0..per_col {
-        let mut line = String::from("   ");
-        for c in 0..cols {
-            let i = row + c * per_col;
-            if i >= menu.programs.len() {
-                continue;
-            }
-            let cursor = if focus == 1 && i == prog_idx { ">" } else { " " };
-            let box_ = if menu.keep[i] { "[x]" } else { "[ ]" };
-            line.push_str(&alloc::format!("{}{}{:<10} ", cursor, box_, menu.programs[i]));
-        }
-        writer.write_string(&line);
-        writer.write_string("\n");
-    }
-
-    writer.set_color(COLOR_WHITE);
-    writer.write_string("\n  Enter - установить, Esc - отмена\n");
-    // Меню перерисовывается целиком на каждое нажатие: один кадр, без
-    // промежуточных состояний между очисткой и содержимым.
-    writer.sync();
-}
-
-/// Ждёт подтверждения Enter (да) или Esc (нет).
-fn confirm(writer: &mut Writer, question: &str) -> bool {
-    writer.write_string("\n");
-    writer.write_string(question);
-    writer.write_string(" [Enter=да, Esc=нет] ");
-    loop {
-        match keyboard::read_key() {
-            Key::Enter => return true,
-            Key::Esc => return false,
-            _ => {}
-        }
-    }
-}
-
-/// Учётная запись, которую заводит установщик.
-pub struct NewAccount {
-    pub name: String,
-    pub password: String,
-}
-
-/// Спрашивает имя и пароль администратора. None - пользователь нажал Esc и
-/// установку отменил.
-///
-/// Имя и пароль набираются латиницей: раскладка клавиатуры в этой системе одна
-/// (US), а учётные записи должны переживать копирование образа на другой
-/// жесткий диск, где нет ни /etc/shadow, ни /etc/passwd.
-fn ask_account(writer: &mut Writer) -> Option<NewAccount> {
-    loop {
-        writer.clear_screen();
-        writer.set_color(COLOR_LIGHT_GREEN);
-        writer.write_string("VitaminOS26 Installer\n");
-        writer.set_color(COLOR_WHITE);
-        writer.write_string("\nУчётная запись администратора.\n\n");
-        writer.write_string("  Имя пользователя: ");
-        // Esc на пустом поле - отмена установки (диск ещё не тронут).
-        let Some(name) = crate::linein::read_line_cancelable(writer, true) else {
-            writer.write_string("\nУстановка отменена.\n");
-            ser("account: cancelled by user");
-            return None;
-        };
-        if !crate::linein::valid_user_name(&name) {
-            writer.set_color(COLOR_LIGHT_RED);
-            writer.write_string(
-                "Не подходит: латинская буква, дальше буквы, цифры, дефис,\n\
-                 подчёркивание; до 31 символа. Имя \"root\" занято.\n\n",
-            );
-            writer.set_color(COLOR_WHITE);
-            continue;
-        }
-
-        writer.write_string("\n  Пароль: ");
-        let p1 = crate::linein::read_line(writer, false);
-        writer.write_string("\n  Пароль ещё раз: ");
-        let p2 = crate::linein::read_line(writer, false);
-        if p1 != p2 {
-            writer.set_color(COLOR_LIGHT_RED);
-            writer.write_string("Пароли не совпадают.\n\n");
-            writer.set_color(COLOR_WHITE);
-            continue;
-        }
-        if !crate::user::password_acceptable(&p1) {
-            writer.set_color(COLOR_LIGHT_RED);
-            writer.write_string("Пароль короче 4 символов.\n\n");
-            writer.set_color(COLOR_WHITE);
-            continue;
-        }
-
-        writer.set_color(COLOR_LIGHT_GREEN);
-        writer.write_string(&alloc::format!(
-            "Готово: будет создан пользователь {} с домашним каталогом /home/{}.\n",
-            name, name
-        ));
-        writer.set_color(COLOR_WHITE);
-        ser(&alloc::format!("account: name={} (password hidden)", name));
-        return Some(NewAccount {
-            name,
-            password: p1,
-        });
-    }
-}
+// Установщик как отдельная программа: общий код копирования остаётся
+// в ядре за привилегированным системным вызовом SYS_INSTALL.
 
 /// Создаёт учётную запись и домашний каталог на смонтированной целевой ФС.
 /// Вызывается из `install_to`, пока цель смонтирована и текущий uid - root.
@@ -361,127 +230,3 @@ fn setup_account(vfs: &mut crate::vfs::Vfs, name: &str, password: &str) {
     }
 }
 
-/// Интерактивный сеанс установщика. true - установка выполнена.
-pub fn run(writer: &mut Writer, vfs: &mut Vfs) -> bool {
-    let active = blockdev::active();
-    let disks: Vec<(DeviceId, String)> = blockdev::scan()
-        .into_iter()
-        .filter(|d| d.id != active)
-        .map(|d| {
-            let desc = d.describe();
-            let name = if desc.is_empty() {
-                alloc::format!("{} ({} МиБ)", d.name(), d.sectors / 2048)
-            } else {
-                alloc::format!("{} ({} МиБ, {})", d.name(), d.sectors / 2048, desc)
-            };
-            (d.id, name)
-        })
-        .collect();
-
-    if disks.is_empty() {
-        writer.clear_screen();
-        writer.write_string("Установщик: не найдено второго диска для установки.\n");
-        writer.write_string("Подключите целевой диск и перезапустите установщик.\n");
-        return false;
-    }
-
-    let mut programs: Vec<String> = vfs
-        .ls("/bin")
-        .map(|v| v.into_iter().map(|(n, _, _)| n).collect())
-        .unwrap_or_default();
-    programs.sort();
-
-    let mut menu = Menu {
-        disks,
-        keep: vec![true; programs.len()],
-        programs,
-    };
-
-    let mut disk_idx = 0usize;
-    let mut prog_idx = 0usize;
-    let mut focus = 0usize;
-
-    loop {
-        draw(writer, &menu, disk_idx, prog_idx, focus);
-        match keyboard::read_key() {
-            Key::Esc => {
-                if confirm(writer, "Отменить установку?") {
-                    return false;
-                }
-            }
-            Key::Tab => focus ^= 1,
-            Key::Up => {
-                if focus == 0 {
-                    disk_idx = disk_idx.saturating_sub(1);
-                } else {
-                    prog_idx = prog_idx.saturating_sub(1);
-                }
-            }
-            Key::Down => {
-                if focus == 0 {
-                    if disk_idx + 1 < menu.disks.len() {
-                        disk_idx += 1;
-                    }
-                } else if prog_idx + 1 < menu.programs.len() {
-                    prog_idx += 1;
-                }
-            }
-            Key::Space if focus == 1 => {
-                menu.keep[prog_idx] = !menu.keep[prog_idx];
-            }
-            Key::Enter => {
-                let target = menu.disks[disk_idx].0;
-                let name = menu.disks[disk_idx].1.clone();
-                // Учётную запись спрашиваем до стирания диска: если пароль
-                // не совпадёт, данные на цели останутся нетронутыми.
-                let Some(account) = ask_account(writer) else {
-                    return false;
-                };
-                if !confirm(
-                    writer,
-                    &alloc::format!("Стереть {} и установить VitaminOS26?", name),
-                ) {
-                    continue;
-                }
-                writer.write_string("\nУстановка... не выключайте питание.\n");
-                let drop: Vec<String> = menu
-                    .programs
-                    .iter()
-                    .zip(menu.keep.iter())
-                    .filter(|(_, k)| !**k)
-                    .map(|(n, _)| n.clone())
-                    .collect();
-                ser(&alloc::format!(
-                    "menu: install target={} drop={}",
-                    name,
-                    drop.len()
-                ));
-                match install_to(target, &drop, &account.name, &account.password, vfs) {
-                    Ok(()) => {
-                        ser("install: OK");
-                        writer.set_color(COLOR_LIGHT_GREEN);
-                        writer.write_string("Готово. Перезагрузка...\n");
-                        writer.set_color(COLOR_WHITE);
-                        return true;
-                    }
-                    Err(e) => {
-                        ser(&alloc::format!("install: ERR {}", e));
-                        writer.write_string("Ошибка установки: ");
-                        writer.write_string(e);
-                        writer.write_string("\n");
-                        let _ = confirm(writer, "Продолжить?");
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Разбор списка программ из аргументов (для неинтерактивного режима).
-#[allow(dead_code)]
-pub fn all_programs(vfs: &Vfs) -> Vec<String> {
-    vfs.ls("/bin")
-        .map(|v| v.into_iter().map(|(n, _, _)| n.to_string()).collect())
-        .unwrap_or_default()
-}

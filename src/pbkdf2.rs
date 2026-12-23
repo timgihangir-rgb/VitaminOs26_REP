@@ -66,14 +66,15 @@ pub fn iteration_count_for_cpu() -> u32 {
     let _ = pbkdf2_sha256(b"benchmark", b"benchmark-salt", 100);
     let elapsed = crate::scheduler::ticks().saturating_sub(start);
 
-    // Один тик = 10 мс. Цель — 200 мс = 20 тиков на проверку.
-    // elapsed измерен для 100 итераций, значит на одну итерацию
-    // уходит elapsed/100 тиков, а на 20 тиков влезает 100*20/elapsed итераций.
+    // Один тик = 1/TICKS_PER_SEC с. Цель — 200 мс = TICKS_PER_SEC/5 тиков
+    // на проверку. elapsed измерен для 100 итераций, значит на одну итерацию
+    // уходит elapsed/100 тиков, а на бюджет влезает 100*бюджет/elapsed итераций.
+    let budget = crate::scheduler::TICKS_PER_SEC / 5;
     let target = if elapsed == 0 {
         // Слишком быстро — берём нижнюю границу и не гадаем.
         MIN_ITERATIONS as u64
     } else {
-        100u64 * 20 / elapsed as u64
+        100u64 * budget / elapsed as u64
     };
     let result = (target as u32).clamp(MIN_ITERATIONS, MAX_ITERATIONS);
     CACHED.store(result, core::sync::atomic::Ordering::Relaxed);

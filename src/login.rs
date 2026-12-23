@@ -1,24 +1,37 @@
 // src/login.rs
 //
-// Вход в систему при загрузке: имя пользователя и пароль, без права сдачи
-// система шеллу.
+// Связка ядра с программой входа /bin/login.
+//
+// Сам диалог (приглашение, попытки, оформление) живёт в userspace -
+// programs/login/main.c, а init-система выбирает программу из /etc/rc.conf
+// (строка `login bin login session`). Здесь остаётся только то, что обязано
+// быть в ring 0:
+//
+//   - проверка пароля по /etc/shadow и передача выбранной учётной записи
+//     обратно ядру (SYS_LOGIN вызывает `attempt`);
+//   - запуск программы входа и переход сеанса на выбранного пользователя.
+//
+// root за консолью по умолчанию не пускаем: он без пароля и существует только
+// для внутренних нужд (установщик, фоновые службы) и для sudouser. Вход root
+// разрешается ключом `login.allow_root_console` в /etc/vita.conf. Если пароль
+// администратора забыт, путь восстановления один: загрузиться с live-образа
+// и починить /etc/passwd вручную.
 //
 // Пока в /etc/passwd нет ни одной учётной записи (загрузка с live-образа или
 // свежий диск, минуя установщик), вход не спрашивается: иначе систему было бы
 // не запустить вовсе. Настоящую защиту даёт только установленная копия, у
-// которой учётная запись создаёт установщик.
-//
-// root за консолью не пускаем - он без пароля и существует только для
-// внутренних нужд (установщик, фоновые службы) и для sudo. Если пароль
-// администратора забыт, путь восстановления один: загрузиться с live-образа
-// и починить /etc/passwd вручную.
+// которой учётную запись создаёт установщик.
 
-use crate::linein::read_line;
+use alloc::string::ToString;
+use spinning_top::Spinlock;
+
+use crate::sysinfo::MemInfo;
 use crate::user::{self, Account};
-use crate::vga::{Writer, COLOR_DARK_GREY, COLOR_LIGHT_GREEN, COLOR_LIGHT_RED, COLOR_WHITE};
+use crate::vga::{Writer, COLOR_DARK_GREY, COLOR_WHITE};
 
-/// Сколько попыток входа подряд.
-const ATTEMPTS: usize = 3;
+/// Учётная запись, выбранная программой входа в текущем сеансе. Заполняется
+/// `attempt` (SYS_LOGIN) и забирается `take_session` после выхода /bin/login.
+static PENDING_SESSION: Spinlock<Option<u16>> = Spinlock::new(None);
 
 /// Итог входа в систему.
 pub enum Outcome {
@@ -27,95 +40,109 @@ pub enum Outcome {
     /// Учётных записей на ФС нет (live-образ, диск мимо установщика):
     /// пароль не спрашиваем, работаем от root.
     NoAccounts,
-    /// Попытки исчерпаны. Шелл запускать нельзя - иначе пароль оказался бы
-    /// не защитой, а формальностью.
+    /// Попытки исчерпаны или программу входа запустить не удалось. Шелл
+    /// запускать нельзя - иначе пароль оказался бы не защитой, а формальностью.
     Failed,
 }
 
-/// Просит логин и пароль и переводит систему на этого пользователя.
-pub fn login(writer: &mut Writer) -> Outcome {
-    crate::vga::serial_write_atomic("[L] login prompt\n");
+/// Сбрасывает выбранную учётную запись перед новым запуском /bin/login.
+pub fn reset_session() {
+    *PENDING_SESSION.lock() = None;
+}
+
+/// Забирает учётную запись, выбранную программой входа. None - вход не
+/// состоялся.
+pub fn take_session() -> Option<u16> {
+    PENDING_SESSION.lock().take()
+}
+
+/// Проверяет пару имя/пароль для программы входа (SYS_LOGIN).
+///
+/// Возвращает uid при успехе или отрицательный код:
+///   -1 - неверные имя/пароль, -2 - битая строка, -3 - учётных записей нет,
+///   -4 - root за консолью запрещён.
+pub fn attempt(name: &str, password: &str) -> i64 {
+    if name.is_empty() {
+        return -2;
+    }
+    if name == "root" && !crate::config::login_allow_root_console() {
+        crate::vga::serial_write_atomic("[L] root console login denied\n");
+        return -4;
+    }
     if user::all().is_empty() {
+        crate::vga::serial_write_atomic("[L] no accounts\n");
+        return -3;
+    }
+    if !user::verify(name, password) {
+        crate::vga::serial_write_atomic("[L] auth FAILED\n");
+        return -1;
+    }
+    let Some(account) = user::lookup(name) else {
+        // Хеш есть, а записи в passwd нет - запись битая.
+        crate::vga::serial_write_atomic("[L] auth FAILED (broken account)\n");
+        return -1;
+    };
+    *PENDING_SESSION.lock() = Some(account.uid);
+    crate::vga::serial_write_atomic("[L] auth OK\n");
+    account.uid as i64
+}
+
+/// Запускает программу входа, выбранную init-системой, и переводит задачу
+/// сеанса на выбранного пользователя.
+pub fn login(writer: &mut Writer, mem: MemInfo) -> Outcome {
+    let mode = crate::config::login_mode();
+    if mode == "never" {
         writer.set_color(COLOR_DARK_GREY);
         writer.write_string(
-            "\nno user accounts on this filesystem - running without login\n\n",
+            "\nlogin disabled (login.mode = never) - running as root\n\n",
+        );
+        writer.set_color(COLOR_WHITE);
+        user::set_current_uid(user::ROOT_UID);
+        return Outcome::NoAccounts;
+    }
+    crate::vga::serial_write_atomic("[L] login prompt\n");
+    if user::all().is_empty() && mode != "always" {
+        writer.set_color(COLOR_DARK_GREY);
+        writer.write_string(
+            "\nno user accounts on this filesystem - running as root\n\n",
         );
         writer.set_color(COLOR_WHITE);
         user::set_current_uid(user::ROOT_UID);
         return Outcome::NoAccounts;
     }
 
-    writer.write_string("\n");
-    for attempt in 1..=ATTEMPTS {
+    // Служба `login` из /etc/rc.conf. Если строки нет (старый образ), берём
+    // обычное имя: молча пускать в шелл без пароля нельзя.
+    let program = match crate::init::login_program() {
+        Some(p) => p,
+        None => {
+            crate::vga::serial_write_atomic(
+                "[L] no login service in /etc/rc.conf; using /bin/login\n",
+            );
+            "login".to_string()
+        }
+    };
+
+    reset_session();
+    let ok = crate::exec::run_program(writer, &[program.as_str()], mem);
+    if !ok {
+        writer.set_color(COLOR_DARK_GREY);
+        writer.write_string("\nlogin: cannot run /bin/");
+        writer.write_string(program.as_str());
+        writer.write_string("\n");
         writer.set_color(COLOR_WHITE);
-        write_prompt(writer, "VitaminOS26 login");
-        writer.write_string("  login: ");
-        writer.sync();
-        let name = read_line(writer, true);
-
-        if name.is_empty() {
-            // Пустая строка - просто следующая попытка, без сообщения.
-            continue;
-        }
-
-        if name == "root" {
-            writer.set_color(COLOR_LIGHT_RED);
-            writer.write_string("root may not log in on the console; use sudo\n");
-            writer.set_color(COLOR_WHITE);
-            writer.sync();
-            continue;
-        }
-
-        writer.write_string("  password: ");
-        let password = read_line(writer, false);
-
-        let ok = user::verify(&name, &password);
-        crate::vga::serial_write_atomic(if ok {
-            "[L] auth OK\n"
-        } else {
-            "[L] auth FAILED\n"
-        });
-        if ok {
-            let account = match user::lookup(&name) {
-                Some(a) => a,
-                None => {
-                    // Хеш есть, а записи в passwd нет - запись битая.
-                    writer.set_color(COLOR_LIGHT_RED);
-                    writer.write_string("account record is broken\n");
-                    writer.set_color(COLOR_WHITE);
-                    writer.sync();
-                    continue;
-                }
-            };
-            user::set_current_uid(account.uid);
-            writer.set_color(COLOR_LIGHT_GREEN);
-            writer.write_string("\nWelcome, ");
-            writer.write_string(&account.name);
-            writer.write_string(".\n\n");
-            writer.set_color(COLOR_WHITE);
-            writer.sync();
-            return Outcome::LoggedIn(account);
-        }
-
-        writer.set_color(COLOR_LIGHT_RED);
-        writer.write_string("Login incorrect\n\n");
-        writer.set_color(COLOR_WHITE);
-
-        if attempt == ATTEMPTS {
-            writer.set_color(COLOR_LIGHT_RED);
-            writer.write_string("Too many attempts\n");
-            writer.set_color(COLOR_WHITE);
-        }
-        writer.sync();
+        return Outcome::Failed;
     }
-    Outcome::Failed
-}
 
-fn write_prompt(writer: &mut Writer, text: &str) {
-    let pad = crate::vga::screen_cols().saturating_sub(text.len()) / 2;
-    for _ in 0..pad {
-        writer.write_string(" ");
-    }
-    writer.write_string(text);
-    writer.write_string("\n\n");
+    let Some(uid) = take_session() else {
+        return Outcome::Failed;
+    };
+    let Some(account) = user::lookup_uid(uid) else {
+        return Outcome::Failed;
+    };
+    user::set_current_uid(account.uid);
+    crate::vga::serial_write_atomic("[L] session user=");
+    crate::vga::serial_write_atomic(&account.name);
+    crate::vga::serial_write_atomic("\n");
+    Outcome::LoggedIn(account)
 }

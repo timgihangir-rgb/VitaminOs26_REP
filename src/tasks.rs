@@ -23,7 +23,7 @@ pub fn spawn(name: &str, args: &[&str]) -> Option<usize> {
             Box::new(move || parallel(limit, nw))
         }
         "ticker" => {
-            let period = parse_u64(args.get(0).copied()).unwrap_or(100);
+            let period = parse_u64(args.get(0).copied()).unwrap_or(crate::scheduler::TICKS_PER_SEC);
             Box::new(move || ticker(period))
         }
         "crashy" => {
@@ -123,7 +123,7 @@ static W_COUNT: [AtomicU64; MAX_WORKERS] = [
 /// а finish-тики близки — это доказывает вытесняющую конкурентность.
 pub fn parallel(limit: u64, nworkers: usize) {
     let nw = if nworkers == 0 { 1 } else { nworkers.min(MAX_WORKERS) };
-    let start = scheduler::ticks() + 300;
+    let start = scheduler::ticks() + 3 * scheduler::TICKS_PER_SEC;
     START_TICK.store(start, Ordering::SeqCst);
     for i in 0..nw {
         W_START[i].store(0, Ordering::SeqCst);
@@ -207,7 +207,11 @@ fn count_primes(lo: u64, hi: u64) -> u64 {
 /// Сердцебиение init-демона: каждые `period` тиков перезаписывает
 /// /tmp/ticker.log текущим счётчиком. Живёт вечно (respawn-демонстрация).
 fn ticker(period: u64) {
-    let period = if period == 0 { 100 } else { period };
+    let period = if period == 0 {
+        crate::scheduler::TICKS_PER_SEC
+    } else {
+        period
+    };
     let mut count: u64 = 0;
     loop {
         let msg = alloc::format!(
@@ -247,7 +251,9 @@ fn crashy(survival: u64) {
 /// успела сделать свой sync_all и выпустить шелл на промпт. Дальше шелл
 /// обязан остаться отзывчивым (история пишется через try_vfs_lock) и мочь
 /// `kill <pid>` — kill() снимает лок принудительно (CRITICAL-3).
-const HOLD_DELAY: u64 = 20;
+/// Тик = 1 мс (TICKS_PER_SEC), поэтому 200 тиков — те же 0.2 с, что были
+/// при 100 Гц.
+const HOLD_DELAY: u64 = 200;
 
 fn holdlock() {
     crate::scheduler::sleep_until(crate::scheduler::ticks() + HOLD_DELAY);
@@ -281,7 +287,7 @@ fn vfslocktest() {
             let _g = crate::scheduler::vfs_lock();
             VICTIM_LOCKED.store(true, Ordering::SeqCst);
             // Спим, держа лок: жертва должна быть убита, а не отпустить сама.
-            crate::scheduler::sleep_until(crate::scheduler::ticks() + 100000);
+            crate::scheduler::sleep_until(crate::scheduler::ticks() + 100_000 * crate::scheduler::TICKS_PER_SEC);
         }),
     ) {
         Some(p) => p,

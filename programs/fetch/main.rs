@@ -68,6 +68,8 @@ const EXIT_COL: *mut i32 = 0x7090 as *mut i32;
 /// Трамплины ядра в низкой памяти (см. progabi.rs). Через них программа
 /// делает int 0x80 — сам kernel ELF она не вызывает.
 const TICKS_PTR: *const fn() -> u64 = 0x7800 as *const fn() -> u64;
+/// Тиков PIT в секунде (см. scheduler::TICKS_PER_SEC в src/scheduler.rs).
+const TICKS_PER_SEC: u64 = 1000;
 const VFS_READ_PTR: *const unsafe fn(*const u8, *mut u8, usize) -> i64 =
     0x7818 as *const unsafe fn(*const u8, *mut u8, usize) -> i64;
 
@@ -817,7 +819,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 fn write_uptime(s: &mut Screen) {
     let ticks: u64 = unsafe { (*TICKS_PTR)() };
-    let total = (ticks / 100) as u32; // PIT 100 Гц
+    let total = (ticks / TICKS_PER_SEC) as u32;
     let h = total / 3600;
     let m = (total / 60) % 60;
     let sec = total % 60;

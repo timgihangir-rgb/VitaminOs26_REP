@@ -12,6 +12,9 @@
 pub const TICKS_PTR: usize = 0x7800;pub const HLT_PTR: usize = 0x7808;
 pub const VFS_WRITE_PTR: usize = 0x7810;
 pub const VFS_READ_PTR: usize = 0x7818;
+/// Дозапись в конец файла: большие загрузки пишутся кусками по 64 КиБ —
+/// первый кусок через vfs_write, остальные через этот трамплин.
+pub const VFS_APPEND_PTR: usize = 0x78D8;
 pub const SLEEP_PTR: usize = 0x7820;
 pub const KBHIT_PTR: usize = 0x7828;
 pub const KBREAD_PTR: usize = 0x7830;
@@ -42,6 +45,34 @@ pub const WAIT_PTR: usize = 0x7898;
 pub const GRID_COLS: usize = 0x78A0;
 pub const GRID_ROWS: usize = 0x78A4;
 pub const NET_STATE_PTR: usize = 0x78A8;
+pub const DISK_LIST_PTR: usize = 0x78B0;
+pub const BIN_LIST_PTR: usize = 0x78B8;
+pub const INSTALL_PTR: usize = 0x78C0;
+pub const REBOOT_PTR: usize = 0x78C8;
+pub const LOGIN_PTR: usize = 0x78D0;
+/// Список задач для /bin/top (proc_list) и список системных счётчиков
+/// (sysinfo). kill отдельным трамплином, чтобы top не собирал вызовы руками.
+pub const PROC_LIST_PTR: usize = 0x78E0;
+pub const KILL_PTR: usize = 0x78E8;
+pub const SYSINFO_PTR: usize = 0x78F0;
+
+// Графическая оболочка: указатели на трамплины SYS_GFX_* (44..50).
+pub const GFX_INFO_PTR: usize = 0x7900;
+pub const GFX_ENABLE_PTR: usize = 0x7908;
+pub const GFX_DISABLE_PTR: usize = 0x7910;
+pub const GFX_CLEAR_PTR: usize = 0x7918;
+pub const GFX_RECT_PTR: usize = 0x7920;
+pub const GFX_TEXT_PTR: usize = 0x7928;
+pub const GFX_PIXEL_PTR: usize = 0x7930;
+pub const GFX_STR_PTR: usize = 0x7938;
+/// Идентификатор задачи и клавиатура для графического терминала.
+pub const GETPID_PTR: usize = 0x7940;
+pub const HOTKEY_PTR: usize = 0x7948;
+pub const KBTRANSLATE_PTR: usize = 0x7950;
+/// Команды настоящего шелла для графического терминала (/bin/term).
+pub const SHELL_PTR: usize = 0x7958;
+/// Освобождение слота завершившейся задачи.
+pub const REAP_PTR: usize = 0x7960;
 
 /// Публикует сетку для ring 3. Зовёт композитор (и `exec` — на случай
 /// запуска программы до того, как сетка посчитана).
@@ -93,6 +124,28 @@ pub const USERDEL_STUB: usize = 0x71F0;
 pub const EXEC_STUB: usize = 0x7200;
 pub const WAIT_STUB: usize = 0x7210;
 pub const NET_STATE_STUB: usize = 0x7220;
+pub const DISK_LIST_STUB: usize = 0x7230;
+pub const BIN_LIST_STUB: usize = 0x7240;
+pub const INSTALL_STUB: usize = 0x7250;
+pub const REBOOT_STUB: usize = 0x7260;
+pub const LOGIN_STUB: usize = 0x7270;
+pub const VFS_APPEND_STUB: usize = 0x7280;
+pub const PROC_LIST_STUB: usize = 0x7290;
+pub const KILL_STUB: usize = 0x72A0;
+pub const SYSINFO_STUB: usize = 0x72B0;
+pub const GFX_INFO_STUB: usize = 0x72C0;
+pub const GFX_ENABLE_STUB: usize = 0x72C8;
+pub const GFX_DISABLE_STUB: usize = 0x72D0;
+pub const GFX_CLEAR_STUB: usize = 0x72D8;
+pub const GFX_RECT_STUB: usize = 0x72E0;
+pub const GFX_TEXT_STUB: usize = 0x72E8;
+pub const GFX_PIXEL_STUB: usize = 0x72F0;
+pub const GFX_STR_STUB: usize = 0x72F8;
+pub const GETPID_STUB: usize = 0x7300;
+pub const HOTKEY_STUB: usize = 0x7308;
+pub const KBTRANSLATE_STUB: usize = 0x7310;
+pub const SHELL_STUB: usize = 0x7318;
+pub const REAP_STUB: usize = 0x7320;
 
 const SYS_TICKS: usize = 0;
 const SYS_HLT: usize = 1;
@@ -116,6 +169,28 @@ const SYS_USERDEL: usize = 18;
 const SYS_EXEC: usize = 19;
 const SYS_WAIT: usize = 20;
 const SYS_NET_STATE: usize = 34;
+const SYS_DISK_LIST: usize = 35;
+const SYS_BIN_LIST: usize = 36;
+const SYS_INSTALL: usize = 37;
+const SYS_REBOOT: usize = 38;
+const SYS_LOGIN: usize = 39;
+const SYS_VFS_APPEND: usize = 40;
+const SYS_PROC_LIST: usize = 41;
+const SYS_KILL: usize = 42;
+const SYS_SYSINFO: usize = 43;
+const SYS_GFX_INFO: usize = 44;
+const SYS_GFX_ENABLE: usize = 45;
+const SYS_GFX_DISABLE: usize = 46;
+const SYS_GFX_CLEAR: usize = 47;
+const SYS_GFX_RECT: usize = 48;
+const SYS_GFX_TEXT: usize = 49;
+const SYS_GFX_PIXEL: usize = 50;
+const SYS_GFX_STR: usize = 51;
+const SYS_GETPID: usize = 52;
+const SYS_HOTKEY: usize = 53;
+const SYS_KBTRANSLATE: usize = 54;
+const SYS_SHELL: usize = 55;
+const SYS_REAP: usize = 56;
 
 fn store_pointer(at: usize, f: usize) {
     unsafe {
@@ -171,6 +246,28 @@ pub fn install() {
     write_stub(EXEC_STUB, SYS_EXEC, true);
     write_stub(WAIT_STUB, SYS_WAIT, true);
     write_stub(NET_STATE_STUB, SYS_NET_STATE, true);
+    write_stub(DISK_LIST_STUB, SYS_DISK_LIST, true);
+    write_stub(BIN_LIST_STUB, SYS_BIN_LIST, true);
+    write_stub(INSTALL_STUB, SYS_INSTALL, true);
+    write_stub(REBOOT_STUB, SYS_REBOOT, true);
+    write_stub(LOGIN_STUB, SYS_LOGIN, true);
+    write_stub(VFS_APPEND_STUB, SYS_VFS_APPEND, true);
+    write_stub(PROC_LIST_STUB, SYS_PROC_LIST, true);
+    write_stub(KILL_STUB, SYS_KILL, true);
+    write_stub(SYSINFO_STUB, SYS_SYSINFO, true);
+    write_stub(GFX_INFO_STUB, SYS_GFX_INFO, true);
+    write_stub(GFX_ENABLE_STUB, SYS_GFX_ENABLE, true);
+    write_stub(GFX_DISABLE_STUB, SYS_GFX_DISABLE, true);
+    write_stub(GFX_CLEAR_STUB, SYS_GFX_CLEAR, true);
+    write_stub(GFX_RECT_STUB, SYS_GFX_RECT, true);
+    write_stub(GFX_TEXT_STUB, SYS_GFX_TEXT, true);
+    write_stub(GFX_PIXEL_STUB, SYS_GFX_PIXEL, true);
+    write_stub(GFX_STR_STUB, SYS_GFX_STR, true);
+    write_stub(GETPID_STUB, SYS_GETPID, true);
+    write_stub(HOTKEY_STUB, SYS_HOTKEY, true);
+    write_stub(KBTRANSLATE_STUB, SYS_KBTRANSLATE, true);
+    write_stub(SHELL_STUB, SYS_SHELL, true);
+    write_stub(REAP_STUB, SYS_REAP, true);
 
     store_pointer(TICKS_PTR, TICKS_STUB);
     store_pointer(HLT_PTR, HLT_STUB);
@@ -193,4 +290,26 @@ pub fn install() {
     store_pointer(EXEC_PTR, EXEC_STUB);
     store_pointer(WAIT_PTR, WAIT_STUB);
     store_pointer(NET_STATE_PTR, NET_STATE_STUB);
+    store_pointer(DISK_LIST_PTR, DISK_LIST_STUB);
+    store_pointer(BIN_LIST_PTR, BIN_LIST_STUB);
+    store_pointer(INSTALL_PTR, INSTALL_STUB);
+    store_pointer(REBOOT_PTR, REBOOT_STUB);
+    store_pointer(LOGIN_PTR, LOGIN_STUB);
+    store_pointer(VFS_APPEND_PTR, VFS_APPEND_STUB);
+    store_pointer(PROC_LIST_PTR, PROC_LIST_STUB);
+    store_pointer(KILL_PTR, KILL_STUB);
+    store_pointer(SYSINFO_PTR, SYSINFO_STUB);
+    store_pointer(GFX_INFO_PTR, GFX_INFO_STUB);
+    store_pointer(GFX_ENABLE_PTR, GFX_ENABLE_STUB);
+    store_pointer(GFX_DISABLE_PTR, GFX_DISABLE_STUB);
+    store_pointer(GFX_CLEAR_PTR, GFX_CLEAR_STUB);
+    store_pointer(GFX_RECT_PTR, GFX_RECT_STUB);
+    store_pointer(GFX_TEXT_PTR, GFX_TEXT_STUB);
+    store_pointer(GFX_PIXEL_PTR, GFX_PIXEL_STUB);
+    store_pointer(GFX_STR_PTR, GFX_STR_STUB);
+    store_pointer(GETPID_PTR, GETPID_STUB);
+    store_pointer(HOTKEY_PTR, HOTKEY_STUB);
+    store_pointer(KBTRANSLATE_PTR, KBTRANSLATE_STUB);
+    store_pointer(SHELL_PTR, SHELL_STUB);
+    store_pointer(REAP_PTR, REAP_STUB);
 }

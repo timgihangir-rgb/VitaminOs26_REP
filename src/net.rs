@@ -60,8 +60,11 @@ const RX_RING_SIZE: usize = 8192;
 const ICMP_ID: u16 = 0x1234;
 const ICMP_SEQ: u16 = 0x0001;
 
-/// Наш адрес в user-net QEMU (10.0.2.0/24, шлюз 10.0.2.2).
-pub const OWN_IP: [u8; 4] = [10, 0, 2, 15];
+/// Наш адрес. По умолчанию — user-net QEMU (10.0.2.0/24, шлюз 10.0.2.2),
+/// переопределяется ключом `net.ip` в /etc/vita.conf.
+pub fn own_ip() -> [u8; 4] {
+    crate::config::net_ip()
+}
 
 // ─── DMA-буферы в .bss ядра (физический адрес < 1 ГиБ, окно PHYS_MEM_OFFSET) ─
 #[repr(align(16))]
@@ -83,29 +86,46 @@ static mut GOT_ICMP: bool = false;
 static mut ICMP_SRC: [u8; 4] = [0; 4];
 
 // ─── ARP-кэш и маршрутизация ────────────────────────────────────────────────
-/// Шлюз user-net QEMU: весь трафик наружу (slirp) идёт через него.
-const GATEWAY: [u8; 4] = [10, 0, 2, 2];
-/// Сеть, в которой живут сам гость, шлюз и DNS — ARP отвечают напрямую.
-const LOCAL_NET: [u8; 3] = [10, 0, 2];
 const ARP_SLOTS: usize = 4;
-const ARP_TTL: u64 = 500; // 5 c при 100 Гц PIT
 static mut ARP_IP: [[u8; 4]; ARP_SLOTS] = [[0; 4]; ARP_SLOTS];
 static mut ARP_MAC: [[u8; 6]; ARP_SLOTS] = [[0; 6]; ARP_SLOTS];
 static mut ARP_TICK: [u64; ARP_SLOTS] = [0; ARP_SLOTS];
+
+/// Лежит ли ip в нашей подсети (`net.ip` + `net.prefix`).
+fn in_local_net(ip: &[u8; 4]) -> bool {
+    let own = own_ip();
+    let bits = crate::config::net_prefix().min(32) as usize;
+    let whole = bits / 8;
+    let rest = bits % 8;
+    for i in 0..whole.min(4) {
+        if ip[i] != own[i] {
+            return false;
+        }
+    }
+    if rest > 0 && whole < 4 {
+        let mask = 0xFFu8 << (8 - rest);
+        if ip[whole] & mask != own[whole] & mask {
+            return false;
+        }
+    }
+    true
+}
+
 /// Кто владеет mac для ip: сам ip в нашей сети либо шлюз.
 fn arp_next_hop(ip: &[u8; 4]) -> [u8; 4] {
-    if ip[..3] == LOCAL_NET {
+    if in_local_net(ip) {
         *ip
     } else {
-        GATEWAY
+        crate::config::net_gateway()
     }
 }
 
 /// Свежая запись кэша для ip (0 = записи нет).
 unsafe fn arp_lookup(ip: &[u8; 4]) -> [u8; 6] {
     let now = crate::scheduler::ticks();
+    let ttl = crate::config::net_arp_ttl();
     for i in 0..ARP_SLOTS {
-        if ARP_IP[i] == *ip && now.saturating_sub(ARP_TICK[i]) < ARP_TTL {
+        if ARP_IP[i] == *ip && now.saturating_sub(ARP_TICK[i]) < ttl {
             return ARP_MAC[i];
         }
     }
@@ -115,15 +135,16 @@ unsafe fn arp_lookup(ip: &[u8; 4]) -> [u8; 6] {
 /// Запомнить развязку из ARP-ответа (перезаписывая слот с тем же ip).
 unsafe fn arp_learn(ip: &[u8; 4], mac: &[u8; 6]) {
     let now = crate::scheduler::ticks();
+    let ttl = crate::config::net_arp_ttl();
     for i in 0..ARP_SLOTS {
-        if ARP_IP[i] == *ip && now.saturating_sub(ARP_TICK[i]) < ARP_TTL {
+        if ARP_IP[i] == *ip && now.saturating_sub(ARP_TICK[i]) < ttl {
             ARP_MAC[i].copy_from_slice(mac);
             ARP_TICK[i] = now;
             return;
         }
     }
     for i in 0..ARP_SLOTS {
-        if ARP_IP[i] != [0; 4] && now.saturating_sub(ARP_TICK[i]) < ARP_TTL {
+        if ARP_IP[i] != [0; 4] && now.saturating_sub(ARP_TICK[i]) < ttl {
             continue; // занята живая запись — вытесняем только устаревшую
         }
         ARP_IP[i].copy_from_slice(ip);
@@ -173,8 +194,7 @@ pub const NET_ERR: i32 = -3; // фатальная ошибка (нет карт
 /// Буфер принятых данных. Реальные страницы (example.com ~1 КБ, iana.org —
 /// десятки КБ) не влезали в прежние 16 КиБ: переполнение молча обрезало хвост
 /// документа. 96 КиБ — с запасом на типичную HTML-страницу целиком.
-const TCP_HS_TIMEOUT: u64 = 400; // 4 c на ARP+SYN-фазу рукопожатия
-
+/// 4 c на ARP+SYN-фазу рукопожатия задаётся ключом net.tcp_handshake_timeout.
 pub const MAX_SOCKETS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -331,6 +351,9 @@ fn checksum(data: &[u8]) -> u16 {
 /// Ищет rtl8139 на PCI (vendor 0x10EC / device 0x8139) и настраивает чип.
 /// Повторные вызовы — no-op; если карты нет (или BAR0 не I/O) — false.
 pub fn init() -> bool {
+    if !crate::config::net_enabled() {
+        return false;
+    }
     unsafe {
         if INITIALIZED {
             return IO_BASE != 0;
@@ -477,7 +500,7 @@ fn arp_request(target_ip: &[u8; 4]) -> bool {
         pkt[5] = 4; // plen
         pkt[6..8].copy_from_slice(&1u16.to_be_bytes()); // oper = request
         pkt[8..14].copy_from_slice(&MAC);
-        pkt[14..18].copy_from_slice(&OWN_IP);
+        pkt[14..18].copy_from_slice(&own_ip());
         pkt[24..28].copy_from_slice(target_ip);
         let len = build_eth(&[0xFF; 6], 0x0806, &pkt);
         tx_send(len)
@@ -503,7 +526,7 @@ fn icmp_echo(target_mac: &[u8; 6], target_ip: &[u8; 4]) -> bool {
         ip[4..6].copy_from_slice(&0x0001u16.to_be_bytes()); // id
         ip[8] = 64; // TTL
         ip[9] = 1; // ICMP
-        ip[12..16].copy_from_slice(&OWN_IP);
+        ip[12..16].copy_from_slice(&own_ip());
         ip[16..20].copy_from_slice(target_ip);
         let ip_sum = checksum(&ip).to_be_bytes();
         ip[10..12].copy_from_slice(&ip_sum);
@@ -612,7 +635,7 @@ fn handle_arp(pkt: &[u8]) {
         if pkt[18..24] != MAC {
             return;
         }
-        if pkt[24..28] != OWN_IP {
+        if pkt[24..28] != own_ip() {
             return;
         }
         // sha отправителя — его MAC, spa (14..18) — его IP. 18..24 — это tha
@@ -636,7 +659,7 @@ fn handle_ipv4(pkt: &[u8]) {
         if pkt.len() < ihl + 8 {
             return;
         }
-        if pkt[16..20] != OWN_IP {
+        if pkt[16..20] != own_ip() {
             return; // не нам
         }
         // Режем «хвост» кадра по длине IP-датаграммы из заголовка: короткие
@@ -705,7 +728,12 @@ unsafe fn tcp_seg_for(s: &Socket, flags: u8, data_off: u8, seq: u32, ack: u32, b
     seg[8..12].copy_from_slice(&ack.to_be_bytes());
     seg[12] = data_off << 4;
     seg[13] = flags;
-    seg[14..16].copy_from_slice(&0xFFFFu16.to_be_bytes()); // window
+    // Окно = реально свободное место в приёмном буфере. При нулевом окне пир
+    // приостанавливает передачу, пока приложение не прочитает данные и не
+    // пришлёт ACK с обновлённым окном (см. tcp_recv).
+    let free = RX_CAP_PER_SOCKET.saturating_sub(s.rx_len);
+    let win = free.min(0xFFFF) as u16;
+    seg[14..16].copy_from_slice(&win.to_be_bytes()); // window
     // checksum (16..18) и urgent (18..20) остаются нулевыми до подсчёта.
     // Опции живут ВНУТРИ TCP-заголовка (hdr = 4*data_off). Для SYN c MSS
     // (data_off == 6) пишем опцию в seg[20..24]; иначе заголовок 20 байт.
@@ -716,7 +744,7 @@ unsafe fn tcp_seg_for(s: &Socket, flags: u8, data_off: u8, seq: u32, ack: u32, b
 
     // TCP checksum: псевдозаголовок (src, dst, 0, 6, tcp_len) + сегмент.
     let mut c = [0u8; 12 + 1400];
-    c[0..4].copy_from_slice(&OWN_IP);
+    c[0..4].copy_from_slice(&own_ip());
     c[4..8].copy_from_slice(&s.dst_ip);
     c[8] = 0;
     c[9] = 6;
@@ -732,7 +760,7 @@ unsafe fn tcp_seg_for(s: &Socket, flags: u8, data_off: u8, seq: u32, ack: u32, b
     ip[4..6].copy_from_slice(&0x0002u16.to_be_bytes()); // id
     ip[8] = 64; // TTL
     ip[9] = 6; // TCP
-    ip[12..16].copy_from_slice(&OWN_IP);
+    ip[12..16].copy_from_slice(&own_ip());
     ip[16..20].copy_from_slice(&s.dst_ip);
     let ip_sum = checksum(&ip);
     ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
@@ -840,15 +868,21 @@ fn process_tcp_segment(sid: SocketId, seg: &[u8]) {
             return;
         }
 
-        // Данные строго по порядку. Переполнение приёмного буфера отбрасываем
-        // (ACKим пропущенное — пир не будет ретрамитить зря).
+        // Данные строго по порядку. Раньше при переполнении буфера мы ACKили
+        // весь сегмент, а данные молча выбрасывали — при больших загрузках
+        // (больше 96 КиБ) это выглядело как «файл скачался, но короче». Теперь
+        // ACK идёт ТОЛЬКО на реально принятые байты; если места нет вовсе,
+        // сегмент не ACKится, и пир ретрамитит его, когда приложение прочитает
+        // данные из сокета. Примитивный, но рабочий flow control.
         if !payload.is_empty() && seq == s.seq_recv {
             let space = RX_CAP_PER_SOCKET.saturating_sub(s.rx_len);
-            let n = payload.len().min(space);
-            s.rx[s.rx_len..s.rx_len + n].copy_from_slice(&payload[..n]);
-            s.rx_len += n;
-            s.seq_recv = seq.wrapping_add(payload.len() as u32);
-            unsafe { let _ = tcp_seg_for(&*s, 0x10, 5, s.seq_send, s.seq_recv, &[]); } // ACK
+            if space > 0 {
+                let n = payload.len().min(space);
+                s.rx[s.rx_len..s.rx_len + n].copy_from_slice(&payload[..n]);
+                s.rx_len += n;
+                s.seq_recv = s.seq_recv.wrapping_add(n as u32);
+                unsafe { let _ = tcp_seg_for(&*s, 0x10, 5, s.seq_send, s.seq_recv, &[]); } // ACK
+            }
         }
         // FIN занимает собственный номер seq (после данных того же сегмента).
         if fin && seq.wrapping_add(payload.len() as u32) == s.seq_recv {
@@ -931,7 +965,9 @@ pub fn tcp_connect(ip: &[u8; 4], port: u16) -> i32 {
                         s.state = SocketState::SynSent;
                     });
                     send_syn_for(sid);
-                } else if now > with_socket(sid, |s| s.start_tick).unwrap() + 200 {
+                } else if now
+                    > with_socket(sid, |s| s.start_tick).unwrap() + 2 * crate::scheduler::TICKS_PER_SEC
+                {
                     free_socket(sid);
                     return NET_ERR;
                 } else if !arp_request(&hop) {
@@ -941,7 +977,8 @@ pub fn tcp_connect(ip: &[u8; 4], port: u16) -> i32 {
             }
             SocketState::SynSent => {
                 rx_poll();
-                if now > with_socket(sid, |s| s.start_tick).unwrap() + TCP_HS_TIMEOUT {
+                if now > with_socket(sid, |s| s.start_tick).unwrap()
+                    + crate::config::net_tcp_handshake_timeout() {
                     free_socket(sid);
                     return NET_ERR;
                 }
@@ -1005,6 +1042,19 @@ pub fn tcp_recv(id: SocketId, buf: &mut [u8]) -> i32 {
             let n = avail.min(buf.len());
             buf[..n].copy_from_slice(&s.rx[s.rx_read..s.rx_read + n]);
             s.rx_read += n;
+            // Освобождаем место в буфере: без переноса данных окно осталось бы
+            // нулевым навсегда и большая загрузка встала бы после первых 96 КиБ.
+            if s.rx_read == s.rx_len {
+                s.rx_read = 0;
+                s.rx_len = 0;
+            } else if s.rx_read >= RX_CAP_PER_SOCKET / 2 {
+                let rem = s.rx_len - s.rx_read;
+                s.rx.copy_within(s.rx_read..s.rx_len, 0);
+                s.rx_read = 0;
+                s.rx_len = rem;
+            }
+            // ACK с обновлённым окном: пир возобновляет передачу.
+            unsafe { let _ = tcp_seg_for(&*s, 0x10, 5, s.seq_send, s.seq_recv, &[]); }
             n as i32
         } else if s.fin_received {
             NET_EOF
@@ -1073,7 +1123,7 @@ pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
 }
 
 /// «ping <a.b.c.d>»: ARP-резолв цели, затем ICMP echo. На каждом этапе ждём
-/// до 2 c (200 тиков PIT 100 Гц), между опросами кольца отдаём CPU.
+/// до 2 c (2 * TICKS_PER_SEC), между опросами кольца отдаём CPU.
 pub fn ping(writer: &mut crate::vga::Writer, addr: &str) {
     let Some(ip) = parse_ip(addr) else {
         writer.write_string("ping: bad address: ");
@@ -1094,7 +1144,7 @@ pub fn ping(writer: &mut crate::vga::Writer, addr: &str) {
 
     // Этап 1: ARP-развязка — из кэша либо запрос и ожидание ответа. Публичные
     // адреса идут через шлюз, ARP спрашиваем у него.
-    let dst_mac = match unsafe { arp_resolve(&arp_next_hop(&ip), 200) } {
+    let dst_mac = match unsafe { arp_resolve(&arp_next_hop(&ip), 2 * crate::scheduler::TICKS_PER_SEC) } {
         Some(m) => m,
         None => {
             writer.write_string("ping: ARP timeout for ");
@@ -1117,7 +1167,7 @@ pub fn ping(writer: &mut crate::vga::Writer, addr: &str) {
         writer.write_string("ping: transmit failed\n");
         return;
     }
-    let deadline = crate::scheduler::ticks() + 200;
+    let deadline = crate::scheduler::ticks() + 2 * crate::scheduler::TICKS_PER_SEC;
     while crate::scheduler::ticks() < deadline {
         rx_poll();
         if unsafe { GOT_ICMP } {
@@ -1132,32 +1182,29 @@ pub fn ping(writer: &mut crate::vga::Writer, addr: &str) {
         return;
     }
     let src = unsafe { ICMP_SRC };
-    let dt = crate::scheduler::ticks().saturating_sub(t0);
+    // Тики переводим в миллисекунды: при TICKS_PER_SEC=1000 сырое число тиков
+    // для пользователя ничего не значит.
+    let dt_ms = crate::scheduler::ticks().saturating_sub(t0) * 1000
+        / crate::scheduler::TICKS_PER_SEC;
     let reply_msg = alloc::format!(
-        "reply from {}.{}.{}.{} ({} ticks)\n",
+        "reply from {}.{}.{}.{} ({} ms)\n",
         src[0],
         src[1],
         src[2],
         src[3],
-        dt
+        dt_ms
     );
     writer.write_string(&reply_msg);
 }
 
 // ─── DNS-резолвер (UDP поверх того же rtl8139) ──────────────────────────────
 
-/// DNS-сервер в user-net QEMU (slirp слушает 10.0.2.3:53 и проксирует хост).
-const DNS_SERVER: [u8; 4] = [10, 0, 2, 3];
 const DNS_PORT: u16 = 53;
 /// Порт источника: фиксированный, чтобы ответ демартизировать по нему.
 const DNS_SRC_PORT: u16 = 0x3E00;
 /// Ответ DNS помещается в один UDP-датаграммный буфер.
 const DNS_RX_CAP: usize = 1024;
-/// 3 c на ARP + запрос + ответ (300 тиков PIT 100 Гц).
-const DNS_TIMEOUT: u64 = 300;
-/// Сколько раз повторяем запрос, прежде чем сдаться.
-const DNS_ATTEMPTS: u32 = 3;
-/// Максимум A-записей, которые разбираем из ответа.
+/// Максимум A-записей, которые разбираем из ответа (ёмкость массива).
 const DNS_MAX_ANS: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -1198,7 +1245,7 @@ unsafe fn udp_send(
     ip[4..6].copy_from_slice(&0x0003u16.to_be_bytes()); // id
     ip[8] = 64; // TTL
     ip[9] = 17; // UDP
-    ip[12..16].copy_from_slice(&OWN_IP);
+    ip[12..16].copy_from_slice(&own_ip());
     ip[16..20].copy_from_slice(dst_ip);
     let ip_sum = checksum(&ip).to_be_bytes();
     ip[10..12].copy_from_slice(&ip_sum);
@@ -1314,9 +1361,11 @@ pub fn dns_resolve(name: &str, out: &mut [[u8; 4]]) -> usize {
         ip: [0; 4],
         ttl: [0; 4],
     }; DNS_MAX_ANS];
+    let dns_server = crate::config::net_dns();
+    let max_ans = crate::config::net_dns_max_answers().min(DNS_MAX_ANS);
 
     // Этап 1: ARP-развязка с DNS-сервером (берётся из общего кэша).
-    let dns_mac = match unsafe { arp_resolve(&DNS_SERVER, 200) } {
+    let dns_mac = match unsafe { arp_resolve(&dns_server, 200) } {
         Some(m) => m,
         None => return 0,
     };
@@ -1324,14 +1373,14 @@ pub fn dns_resolve(name: &str, out: &mut [[u8; 4]]) -> usize {
         // Этап 2: отправляем запрос и ждём ответа с нашим ID. UDP не имеет
         // ретрасмитов — потерянная датаграмма молча ломала весь резолв, поэтому
         // повторяем запрос с новым ID (старый ответ отфильтруется по ID).
-        for _ in 0..DNS_ATTEMPTS {
+        for _ in 0..crate::config::net_dns_attempts() {
             DNS_QUERY_ID = DNS_QUERY_ID.wrapping_add(1);
             let q = dns_build_query(name, DNS_QUERY_ID);
-            if !udp_send(&dns_mac, &DNS_SERVER, DNS_SRC_PORT, DNS_PORT, &q) {
+            if !udp_send(&dns_mac, &dns_server, DNS_SRC_PORT, DNS_PORT, &q) {
                 return 0;
             }
             DNS_REPLY_LEN = 0;
-            let deadline = crate::scheduler::ticks() + DNS_TIMEOUT;
+            let deadline = crate::scheduler::ticks() + crate::config::net_dns_timeout();
             while crate::scheduler::ticks() < deadline {
                 rx_poll();
                 if DNS_REPLY_LEN > 0 {
@@ -1345,7 +1394,7 @@ pub fn dns_resolve(name: &str, out: &mut [[u8; 4]]) -> usize {
             let n = dns_parse_answer(
                 &DNS_REPLY[..DNS_REPLY_LEN],
                 DNS_QUERY_ID,
-                &mut answers[..],
+                &mut answers[..max_ans],
             );
             if n > 0 {
                 for i in 0..n.min(out.len()) {

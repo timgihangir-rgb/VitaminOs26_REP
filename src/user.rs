@@ -348,7 +348,7 @@ pub fn add(name: &str, password: &str, home: &str) -> Result<Account, &'static s
 /// нужным владельцем сразу, иначе он остался бы принадлежать root и обычный
 /// пользователь не смог бы в нём ничего создать.
 ///
-/// Вызывается от root (установщик, `sudo adduser`).
+/// Вызывается от root (установщик, `sudouser adduser`).
 pub fn add_with_home(name: &str, password: &str) -> Result<Account, &'static str> {
     crate::scheduler::with_vfs(|v| add_with_home_vfs(v, name, password))
 }

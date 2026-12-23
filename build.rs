@@ -77,5 +77,6 @@ fn main() {
     println!("cargo:rerun-if-changed=src/bootldr/layout.inc");
     println!("cargo:rerun-if-changed=src/bootldr/print.inc");
     println!("cargo:rerun-if-changed=src/bootldr/print32.inc");
+    println!("cargo:rerun-if-changed=config/vita.conf");
     println!("cargo:rerun-if-changed=linker.ld");
 }

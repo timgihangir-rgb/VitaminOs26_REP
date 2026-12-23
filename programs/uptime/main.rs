@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! uptime: время работы системы из тиков PIT (100 Гц) в формате HH:MM:SS.
+//! uptime: время работы системы из тиков PIT (1000 Гц) в формате HH:MM:SS.
 //! Читает сискол ticks() через ABI-трамплин (progabi), пишет прямо в VGA.
 
 const VGA: *mut u8 = 0xB8000 as *mut u8;
@@ -42,6 +42,9 @@ const TICKS_PTR: *const fn() -> u64 = 0x7800 as *const fn() -> u64;
 const EXIT_ROW: *mut i32 = 0x708C as *mut i32;
 const EXIT_COL: *mut i32 = 0x7090 as *mut i32;
 
+/// Тиков PIT в секунде (см. scheduler::TICKS_PER_SEC в src/scheduler.rs).
+const TICKS_PER_SEC: u64 = 1000;
+
 const WHITE: u8 = 0x0F;
 const CYAN: u8 = 0x0B;
 const GREEN: u8 = 0x0A;
@@ -69,7 +72,7 @@ pub extern "C" fn _start(_argc: usize, _argv: *const *const u8, vga_offset: usiz
         col: 0,
     };
 
-    let secs = ticks / 100; // PIT 100 Гц -> секунды
+    let secs = ticks / TICKS_PER_SEC;
     let hours = (secs / 3600) % 24;
     let mins = (secs / 60) % 60;
     let secs = secs % 60;

@@ -85,12 +85,16 @@ STACK_TOP        equ 0x5000
 ; 0xA0000..0xBFFFF и BIOS-scratch обходятся стороной.
 VBE_INFO         equ 0x1000       ; VbeInfo, 512 байт (AX=4F00)
 VBE_MODES        equ 0x1200       ; VbeModeInfo, 256 байт (AX=4F01)
+VBE_LIST         equ 0x1400       ; копия списка режимов из VBE_INFO+0x0E
+VBE_LIST_MAX     equ 256          ; слов вместе с терминатором 0xFFFF
+VBE_MAX_WIDTH    equ 1280         ; потолок выбора: EDID загрузчик не читает,
+VBE_MAX_HEIGHT   equ 1024         ; поэтому 4K-режим из списка BIOS не берём
 VBE_OK           equ 0x1300       ; dw: 1 - графический режим включён
 VBE_BEST_MODE    equ 0x1302       ; dw: номер выбранного режима
 VBE_BEST_PIX     equ 0x1304       ; dd: разрешение в пикселях
 VBE_BEST_BPP     equ 0x1308       ; db: бит на пиксель
 VBE_MODE_CNT     equ 0x130A       ; dw: сколько режимов перечислено
-VBE_IDX          equ 0x130C       ; dw: индекс перебираемого режима
+VBE_IDX          equ 0x130C       ; dw: номер текущего режима при переборе
 VBE_RET          equ 0x130E       ; dw: результат последнего INT 10h
 
 ; Ячейки, общие для защищённого режима и 16-битного трамплина BIOS.

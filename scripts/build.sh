@@ -108,7 +108,19 @@ for prog_dir in "$PROGRAMS_DIR"/*/; do
         for src in "${c_srcs[@]}"; do
             obj="${src%.c}.o"
             echo "    CC $src"
-            $CC -m64 -nostdlib -ffreestanding -fno-stack-protector -fno-pic \
+            # -O2: без флага gcc компилирует в -O0, и растеризация (блит
+            # поверхности, композитор) обходилась в 7-9 раз дороже — на
+            # медленном TCG это была основная причина «проскока» кадров.
+            #
+            # -mno-sse/-mno-sse2/-mno-mmx/-mno-avx обязательны при -O2:
+            # оптимизатор охотно кладёт числа в xmm-регистры, а в модели
+            # процессора QEMU, на которой гоняется система, SSE отсутствует —
+            # первая же movq/movaps даёт #UD и убивает процесс (проверено:
+            # gfxsrv падал на 0x40117c). Контекстное переключение XMM не
+            # сохраняет, поэтому без этих флагов SSE нельзя разрешать и в
+            # ядре.
+            $CC -m64 -O2 -mno-sse -mno-sse2 -mno-mmx -mno-avx \
+                -nostdlib -ffreestanding -fno-stack-protector -fno-pic \
                 -mno-red-zone -c "$src" -o "$obj" 2>&1
             objs+=("$obj")
         done
@@ -204,8 +216,7 @@ echo "Live ISO:      $ISO_LIVE"
 echo "Installer ISO: $ISO_INSTALLER"
 echo "Disk (live):   $IMG"
 echo "Disk (inst):   $INST_IMG"
-echo "Run live: qemu-system-x86_64 -cdrom $ISO_LIVE -drive file=$IMG,format=raw,if=ide"
-echo "Run installer: qemu-system-x86_64 -cdrom $ISO_INSTALLER \\"
-echo "    -drive file=$INST_IMG,format=raw,if=ide \\"
-echo "    -drive file=target/blank.img,format=raw,if=ide"
+echo "Run live: ./scripts/run.sh"
+echo "Run installer: ./scripts/run-installer.sh"
+echo "Run on disk: ./scripts/run-vdisk.sh"
 echo "================================="

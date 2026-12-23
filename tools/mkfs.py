@@ -51,7 +51,14 @@ TYPE_DIR = 2
 
 # TEMP(3.2): clock/crashy исключены - латентная порча контекста при спавне
 # задач под вытеснением (см. bigtodo, блокер zero-ctx). Вернуть после фикса.
-RC_CONF = "# VitaminOS26 init services\nticker builtin respawn\n"
+#
+# login ... session - программа входа, которую init запускает перед сеансом.
+# Её внешний вид настраивается в /etc/login.conf (LOGIN_CONF ниже).
+RC_CONF = ("# VitaminOS26 init services\n"
+           "ticker builtin respawn\n"
+           "login bin login session\n"
+           "# Graphical desktop (starts after login, as the logged-in user)\n"
+           "gfxsrv bin desktop\n")
 
 # Конфиг fetch: какие строки сводки показывать и в каком порядке.
 # Одна строка = один ключ; порядок строк = порядок вывода. Строки с '=' —
@@ -61,10 +68,10 @@ RC_CONF = "# VitaminOS26 init services\nticker builtin respawn\n"
 # добавится новый пункт, дефолтный вывод без конфига не изменится, а с этим
 # файлом — да, и это будет заметно в тестах.
 FETCH_CONF = """\
-# /etc/fetch.conf - что показывает команда `fetch`.
+# /etc/fetch.conf - what the `fetch` command displays.
 #
-# Строка без '=' добавляет пункт в вывод (порядок строк = порядок вывода).
-# Строка с '=' задаёт параметр: art, color.
+# A line without '=' adds an item to the output (line order = output order).
+# A line with '=' sets an option: art, color.
 #
 # art   = capsule | pill | vcircle | none
 # color = on | off
@@ -95,52 +102,96 @@ color = on
 # заводскими значениями. В частности, start_url пуст — тогда `web` без
 # аргументов печатает справку, а не лезет в сеть сам.
 WEB_CONF = """\
-# /etc/web.conf - настройки мини-браузера `web`.
+# /etc/web.conf - settings for the `web` mini-browser.
 #
-#   web                      открыть start_url (пусто = показать справку)
+#   web                      open start_url (empty = show help)
 #   web [-c PATH] host [port [path]] | url
 #
-# Аргументы командной строки перекрывают файл.
+# Command-line arguments override this file.
 
-; Сеть -----------------------------------------------------------------
-# Что открывать без аргументов. Пусто = показывать справку.
+; Network ---------------------------------------------------------------
+# What to open without arguments. Empty = show help.
 start_url =
-# Заголовки запроса. accept_encoding пуст не по недосмотру: распаковки
-# gzip в браузере нет, а объявить кодировку = получить битый текст.
+# Request headers. accept_encoding is empty on purpose: the browser has no
+# gzip decompression, so announcing an encoding would yield garbled text.
 user_agent = VitaminOS-web/1.0
 accept = text/html
+# Russian is requested first: sites that let you choose a language open the
+# Russian version. Empty = no Accept-Language header is sent.
+accept_language = ru-RU,ru;q=0.9,en;q=0.8
 accept_encoding =
-# Порт, если в адресе схемы нет. Полезно для своего сервера на 8080:
-# достаточно набрать `web 10.0.2.2` вместо `web 10.0.2.2 8080 /`.
+# Port to use when the URL has no scheme. Useful for a local server on 8080:
+# just type `web 10.0.2.2` instead of `web 10.0.2.2 8080 /`.
 default_port = 80
-# Таймауты в тиках PIT (100 Гц): connect / send / recv.
-timeout_connect = 800
-timeout_send = 800
-timeout_recv = 4000
-# Предел загрузки в байтах; 0 = сколько влезет в буфер (96 КБ).
+# Timeouts in PIT ticks (1000 Hz): connect / send / recv.
+timeout_connect = 8000
+timeout_send = 8000
+timeout_recv = 40000
+# Download limit in bytes; 0 = as much as fits in the buffer (1 MiB).
 max_download = 0
 max_redirects = 5
 
-# Экран ----------------------------------------------------------------
-# Ширина текста, 40..74. Меньше — уже, но 74 это потолок.
+# Screen ----------------------------------------------------------------
+# Text width, 40..74. Smaller is narrower, but 74 is the ceiling.
 width = 74
-# Подписи [N] у ссылок и строка состояния внизу (Ln/ Lnk / URL).
+# [N] link labels and the status bar at the bottom (Ln / Lnk / URL).
 link_numbers = on
 status_bar = on
 show_url = on
-# Печатать строку статуса и заголовки ответа перед текстом страницы.
+# Print the status line and response headers before the page text.
 show_headers = off
-# off = монохром (весь интерфейс серым).
+# off = monochrome (the whole interface in grey).
 color = on
 
-# Поведение ------------------------------------------------------------
-# Глубина кнопки «назад», 0..12. history = 0 — без истории.
+# Behaviour -------------------------------------------------------------
+# Back-button depth, 0..12. history = 0 - no history.
 history = 12
 
-# Клавиши --------------------------------------------------------------
+# Keys ------------------------------------------------------------------
 key_quit = q
 key_back = h
 key_goto = g
+# Save the current page/file body to disk (default name comes from the URL).
+key_save = s
+# Where to save it; empty = current directory.
+save_dir =
+"""
+
+# Конфиг экрана входа: /etc/login.conf. Формат `ключ = значение`,
+# `#` и `;` - комментарии. Программа входа читает его при каждом старте,
+# значения по умолчанию совпадают с заводаскими в programs/login/main.c.
+# Цвета: black, blue, green, cyan, red, magenta, brown, light_grey,
+# dark_grey, light_blue, light_green, light_cyan, light_red, light_magenta,
+# light_yellow, white (или число 0x00..0xFF).
+LOGIN_CONF = """\
+# /etc/login.conf - VitaminOS26 login screen.
+
+; Texts -----------------------------------------------------------------
+title = VitaminOS26 login
+login_prompt = login:
+password_prompt = password:
+# %s is replaced with the name of the user who logged in.
+welcome = Welcome, %s.
+error = Login incorrect
+too_many = Too many attempts
+root_denied = root may not log in on the console; use sudouser
+
+; Behaviour -------------------------------------------------------------
+# How many consecutive failures are allowed, 1..10.
+attempts = 3
+# on = clear the screen before prompting.
+clear_screen = on
+
+; Layout ----------------------------------------------------------------
+# Title row (0 = the very top) and prompt indentation.
+title_row = 2
+margin = 2
+
+; Colors ----------------------------------------------------------------
+color_title = light_green
+color_prompt = white
+color_error = light_red
+color_success = light_green
 """
 
 now = 0
@@ -293,6 +344,10 @@ def build_image(img_path, programs, size=IMG_SIZE, kernel=None, installer=False,
     nxt += 1
     ino_webconf = nxt
     nxt += 1
+    ino_loginconf = nxt
+    nxt += 1
+    ino_vitaconf = nxt
+    nxt += 1
 
     bin_entries = []
     for k, (name, path) in enumerate(programs):
@@ -333,6 +388,18 @@ def build_image(img_path, programs, size=IMG_SIZE, kernel=None, installer=False,
     etc_entries.append(("fetch.conf", ino_fetchconf))
     fsb.write_file("web.conf", WEB_CONF.encode(), ino=ino_webconf)
     etc_entries.append(("web.conf", ino_webconf))
+    fsb.write_file("login.conf", LOGIN_CONF.encode(), ino=ino_loginconf)
+    etc_entries.append(("login.conf", ino_loginconf))
+    # Центральный конфиг системы. Заводская копия лежит в config/vita.conf и
+    # включается в ядро через include_str! (src/config.rs), поэтому отдельной
+    # строки в этом файле нет - образ получает ровно тот же текст.
+    config_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "config", "vita.conf"
+    )
+    with open(config_path, "rb") as f:
+        vita_conf = f.read()
+    fsb.write_file("vita.conf", vita_conf, ino=ino_vitaconf)
+    etc_entries.append(("vita.conf", ino_vitaconf))
     if installer:
         fsb.write_file("installer", b"1\n", ino=ino_marker)
         etc_entries.append(("installer", ino_marker))

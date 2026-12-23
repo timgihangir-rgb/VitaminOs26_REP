@@ -11,6 +11,7 @@ mod acpi;
 mod ahci;
 mod bcache;
 mod blockdev;
+mod config;
 mod cursor;
 mod desk;
 mod devices;
@@ -18,6 +19,7 @@ mod elf;
 mod exec;
 mod fb;
 mod fs;
+mod gfx;
 mod halt;
 mod init;
 mod install;
@@ -26,6 +28,7 @@ mod keyboard;
 mod linein;
 mod login;
 mod memory;
+mod mouse;
 mod net;
 mod paging;
 mod part;
@@ -44,13 +47,13 @@ mod splash;
 mod syscall;
 mod sysinfo;
 mod tasks;
-mod top;
 mod usb;
 mod user;
 mod vfs;
 mod vga;
 mod vitafs;
 mod wal;
+mod win;
 
 // Глобальный аллокатор - канареечная обёртка над linked_list_allocator
 // (src/ralloc.rs): ловит переполнение блоков (zero-writer) и сохраняет
@@ -119,6 +122,7 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
     }
 
     let mem = sysinfo::MemInfo::from_memory_map(memory_regions);
+    sysinfo::set_total_kb(mem.total_usable);
     let mut vfs = vfs::Vfs::new();
 
     crate::vga::serial_write_atomic("[M] pre-mount\n");
@@ -129,6 +133,34 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
         splash::fail(&mut writer, "vitafs: no disk - filesystem disabled");
     }
 
+    // Центральный конфиг /etc/vita.conf: создаём заводской файл, если его нет,
+    // и раскладываем настройки по подсистемам до запуска задач.
+    config::boot(&mut vfs);
+    if !config::boot_splash() {
+        // Баннер нарисован до монтирования ФС, когда конфиг ещё недоступен:
+        // если файл запрещает сплэш, убираем его сразу после чтения.
+        writer.clear_screen();
+        writer.sync();
+    }
+    splash::step(&mut writer, "system config: /etc/vita.conf");
+
+    // Режим установщика: на установочной ФС лежит маркер /etc/installer.
+    // Сам установщик - обычная программа /bin/installer (см. programs/installer),
+    // ядро лишь запускает её вместо шелла. Привилегированную часть (копирование
+    // ФС и загрузчика на цель) она просит системным вызовом SYS_INSTALL.
+    let installer_mode = install::marker_present(&vfs);
+
+    // Поверхности окон — часть графической оболочки, а не текстового вывода.
+    // В издании установщика они не нужны: мастер работает с текстовой тенью
+    // 0xB8000, а композитор fb всё равно дорисовывает её в кадр. Инициализируем
+    // пул только для обычной системы и только до создания адресных пространств
+    // задач (оттуда отображения верхней половины копируются в каждое новое).
+    if fb::active() && !installer_mode {
+        if !win::init() {
+            vga::serial_write_atomic("[WIN] no window surfaces\n");
+        }
+    }
+
     scheduler::init();
     scheduler::set_vfs(&mut vfs);
     interrupts::init();
@@ -137,7 +169,7 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
     // USB-клавиатура поднимается отдельной задачей: сброс порта по USB-специ
     // требует паузы в десятки миллисекунд, а загрузку тормозить нельзя.
     let _ = scheduler::spawn("usbkbd", alloc::boxed::Box::new(|| usb::run()));
-    splash::step(&mut writer, "multitasking ready (PIT 100 Hz)");
+    splash::step(&mut writer, "multitasking ready (PIT 1000 Hz)");
 
     // ACPI нужен только ради `shutdown`/`reboot`, но искать FADT дешевле
     // один раз на старте, чем по каждому вызову. На сплэше показываем, что
@@ -145,15 +177,6 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
     // «висит».
     acpi::init();
     splash::step(&mut writer, acpi::describe());
-
-    // Режим установщика: на установочной ФС лежит маркер /etc/installer.
-    // Тогда поднимаем не обычную систему, а интерактивный установщик.
-    if install::marker_present(&vfs) {
-        crate::vga::serial_write_atomic("[M] installer mode\n");
-        install::run(&mut writer, &mut vfs);
-        // После установки (или отмены) обычная система не нужна - перезагрузка.
-        power::reboot(&mut writer);
-    }
 
     crate::vga::serial_write_atomic("[M] pre-boot\n");
 
@@ -167,16 +190,7 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
     // Задача-композитор: раз в 2 тика дорисовывает изменившиеся строки в
     // линейный фреймбуфер. В текстовом режиме не нужна.
     if fb::active() {
-        let _ = scheduler::spawn(
-            "fbflush",
-            alloc::boxed::Box::new(|| loop {
-                // Рисуем сразу, спим после: иначе между появлением текста в
-                // буфере и его отрисовкой проходит лишний тик, и большой
-                // вывод ложится на экран заметными ступеньками.
-                fb::tick();
-                scheduler::sleep_until(scheduler::ticks() + 1);
-            }),
-        );
+        let _ = scheduler::spawn("fbflush", alloc::boxed::Box::new(|| fb::run_compositor()));
         crate::vga::serial_write_atomic("[M] fb compositor task started\n");
     }
 
@@ -184,10 +198,10 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
     // не успевают отрисоваться композитором и проскакивают за один кадр.
     splash::wait_enter(&mut writer);
     splash::finish(&mut writer);
-    // Вход в систему. Пока учётных записей нет (live-образ, свежий диск),
-    // login::login пропускает запрос и работаем от root; на установленной
-    // системе без верного пароля шелл не запускается вовсе.
-    match login::login(&mut writer) {
+    // Вход в систему. Диалог и оформление живут в /bin/login (служба
+    // `login ... session` из /etc/rc.conf, см. programs/login), ядро только
+    // проверяет пароль и переводит сеанс на выбранную учётную запись.
+    match login::login(&mut writer, mem) {
         login::Outcome::LoggedIn(account) => {
             // Рабочий каталог - домашний. Если его нет (удалённая запись в
             // passwd), остаёмся в корне, а не падаем.
@@ -203,8 +217,64 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
         }
     }
     // Рабочие столы поднимаются до шелла: основной шелл — это стол 0, и его
-    // экран уже на дисплее, остальные стартуют приостановленными.
-    desk::boot(mem, &mut vfs);
+    // экран уже на дисплее, остальные стартуют приостановленными. Все они
+    // работают от пользователя, вошедшего в систему.
+    let session_uid = user::current_uid();
+    desk::boot(mem, &mut vfs, session_uid);
+    // Графическая оболочка — init-служба с флагом `desktop` в /etc/rc.conf.
+    // Стартует после входа и работает от имени вошедшего пользователя.
+    // В издании установщика она НЕ поднимается вместе со всеми своими
+    // компонентами (gfxsrv -> wm -> term): мастер сам владеет экраном и
+    // клавиатурой, а графический стол перехватил бы ввод у него.
+    let desktop_started = if installer_mode {
+        vga::serial_write_atomic("[M] installer: desktop disabled\n");
+        false
+    } else {
+        init::boot_desktop(session_uid)
+    };
+    // На установочном носителе сразу запускаем /bin/installer: это обычная
+    // ring3-программа, поэтому ей доступны композитор, клавиатура и syscalls.
+    // На live/установленной системе маркера нет, и установщик можно запустить
+    // вручную из шелла.
+    if installer_mode {
+        crate::vga::serial_write_atomic("[M] installer mode\n");
+        exec::run_program(&mut writer, &["installer"], mem);
+        // После установки (или отмены) обычная система не нужна - перезагрузка.
+        power::reboot(&mut writer);
+    }
+    if desktop_started {
+        // Даём графическому серверу время включить режим. Если кадра нет
+        // (BIOS без VBE), пул окон не готов или сервер не поднялся,
+        // возвращаемся к обычному текстовому шеллу, иначе система выглядела
+        // бы зависшей на пустом экране.
+        let deadline = crate::scheduler::ticks() + 3 * crate::scheduler::TICKS_PER_SEC;
+        while !crate::gfx::active() && crate::scheduler::ticks() < deadline {
+            crate::halt::hlt();
+        }
+        if crate::gfx::active() && task_alive_by_name("gfxsrv") {
+            // Графический стол забрал клавиатуру и экран. Ядерный шелл не
+            // должен запускаться: он читал бы тот же буфер сканкодов и крал
+            // бы нажатия у терминала. Если композитор упал, откатываемся
+            // в текстовый шелл, а не висим без него.
+            let mut next_check = crate::scheduler::ticks() + 100;
+            loop {
+                crate::halt::hlt();
+                if crate::scheduler::ticks() >= next_check {
+                    next_check = crate::scheduler::ticks() + 100;
+                    if !task_alive_by_name("gfxsrv") {
+                        crate::vga::serial_write_atomic("[M] gfxsrv died, text shell\n");
+                        kill_by_name("wm");
+                        kill_by_name("term");
+                        crate::gfx::disable();
+                        break;
+                    }
+                }
+            }
+        } else {
+            crate::gfx::disable();
+        }
+        crate::vga::serial_write_atomic("[M] desktop failed, text shell\n");
+    }
     shell::run_shell(&mut writer, mem, &mut vfs, 0);
     crate::vga::serial_write_atomic("[M] shell-exit\n");
 }
@@ -212,6 +282,37 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
 fn halt_loop() -> ! {
     loop {
         crate::halt::hlt();
+    }
+}
+
+/// Жива ли задача с таким именем (для проверки, что композитор не умер).
+fn task_alive_by_name(name: &str) -> bool {
+    let mut procs = alloc::vec::Vec::new();
+    crate::scheduler::list(&mut procs);
+    procs.iter().any(|p| {
+        p.state != "finished"
+            && core::str::from_utf8(&p.name)
+                .unwrap_or("")
+                .split('\0')
+                .next()
+                == Some(name)
+    })
+}
+
+/// Убирает графические клиенты при откате в текстовый шелл, чтобы они не
+/// крали сканкоды у ядерного шелла.
+fn kill_by_name(name: &str) {
+    let mut procs = alloc::vec::Vec::new();
+    crate::scheduler::list(&mut procs);
+    for p in procs {
+        if core::str::from_utf8(&p.name)
+            .unwrap_or("")
+            .split('\0')
+            .next()
+            == Some(name)
+        {
+            crate::scheduler::kill(p.pid);
+        }
     }
 }
 

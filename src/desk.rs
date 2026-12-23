@@ -24,10 +24,16 @@ use crate::vga::{self, Writer};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use spinning_top::Spinlock;
 
-/// Сколько рабочих столов.
+/// Максимум рабочих столов (массивы и горячие клавиши рассчитаны на четыре).
 pub const COUNT: usize = 4;
+
+/// Сколько столов реально поднимать: `desk.count` из /etc/vita.conf.
+pub fn count() -> usize {
+    crate::config::desk_count().clamp(1, COUNT)
+}
 
 /// Состояние одного рабочего стола.
 struct Desk {
@@ -49,6 +55,11 @@ static mut DESKS: [Option<Desk>; COUNT] = [None, None, None, None];
 /// Индекс активного стола.
 static FOCUS: AtomicUsize = AtomicUsize::new(0);
 
+/// Параметры сеанса (память для sysinfo и uid), нужные для перезапуска
+/// стола из init после `init stop deskN`.
+static SESSION_MEM: Spinlock<Option<crate::sysinfo::MemInfo>> = Spinlock::new(None);
+static SESSION_UID: AtomicU16 = AtomicU16::new(0);
+
 fn desks() -> &'static mut [Option<Desk>; COUNT] {
     unsafe { &mut DESKS }
 }
@@ -63,6 +74,13 @@ fn desk(i: usize) -> Option<&'static mut Desk> {
 /// Активный стол.
 pub fn focused() -> usize {
     FOCUS.load(Ordering::SeqCst)
+}
+
+/// Параметры памяти сеанса для шелла графического терминала: он выполняет
+/// команды ядерного шелла по запросу ring3, а сам шелл в графическом режиме
+/// не работает и доступ к `SESSION_MEM` из `run_session` не получает.
+pub fn session_mem() -> Option<crate::sysinfo::MemInfo> {
+    *SESSION_MEM.lock()
 }
 
 /// Индекс стола, в котором работает текущая задача. Обычно совпадает с
@@ -156,7 +174,12 @@ pub fn set_fg(pid: usize) {
 /// Вызывается из хука клавиатуры, поэтому здесь нельзя блокироваться: всё
 /// делается без аллокаций и без захвата VFS (cwd читаем/пишем напрямую).
 pub fn activate(n: usize) -> bool {
-    if n >= COUNT {
+    // В графическом сеансе текстовых столов нет: их шеллы писали бы в
+    // текстовую тень и воровали клавиатуру у окна терминала.
+    if crate::gfx::active() {
+        return false;
+    }
+    if n >= count() || !crate::config::desk_switch() {
         return false;
     }
     let prev = FOCUS.load(Ordering::SeqCst);
@@ -194,7 +217,6 @@ pub fn activate(n: usize) -> bool {
 fn on_hotkey(target: usize) {
     activate(target);
 }
-
 /// Точка входа задачи-шелла рабочего стола. Отдельная задача, а не
 /// дополнительный цикл внутри основного шелла: иначе `run vita` занял бы
 /// единственный канал ввода и переключать столы было бы нечем.
@@ -208,8 +230,11 @@ fn desk_shell(index: usize, mem: crate::sysinfo::MemInfo) -> ! {
 }
 
 /// Поднимает рабочие столы. `mem` нужен шеллам, `vfs` — чтобы снять
-/// начальный cwd (у стола он свой, а не общий).
-pub fn boot(mem: crate::sysinfo::MemInfo, vfs: &mut Vfs) {
+/// начальный cwd (у стола он свой, а не общий), `uid` — пользователь,
+/// вошедший в систему: все столы работают от его имени.
+pub fn boot(mem: crate::sysinfo::MemInfo, vfs: &mut Vfs, uid: u16) {
+    *SESSION_MEM.lock() = Some(mem);
+    SESSION_UID.store(uid, Ordering::SeqCst);
     keyboard::set_hotkey_hook(on_hotkey);
     // Клавиши, нажатые на экране загрузки, не должны всплыть в промпте.
     keyboard::clear_hotkeys();
@@ -224,11 +249,13 @@ pub fn boot(mem: crate::sysinfo::MemInfo, vfs: &mut Vfs) {
 
     // Остальные столы — отдельные задачи, стартующие уже приостановленными:
     // иначе они нарисуют своё приглашение поверх первого экрана.
-    for i in 1..COUNT {
+    let total = count();
+    for i in 1..total {
         let cwd = vfs.pwd();
         let entry = Box::new(move || desk_shell(i, mem));
         match scheduler::spawn_suspended(&format!("desk{}", i + 1), entry) {
             Some(pid) => {
+                scheduler::set_uid(pid, uid);
                 let d = new_desk(pid, cwd);
                 if let Some(slot) = desks().get_mut(i) {
                     *slot = Some(d);
@@ -241,4 +268,28 @@ pub fn boot(mem: crate::sysinfo::MemInfo, vfs: &mut Vfs) {
             }
         }
     }
+}
+
+/// Поднимает шелл стола `index` заново после `init stop deskN`.
+/// Стол 0 — основной шелл (pid 0), его перезапуск не поддерживается.
+pub fn respawn(index: usize) -> Option<usize> {
+    if index == 0 || index >= COUNT {
+        return None;
+    }
+    let mem = (*SESSION_MEM.lock())?;
+    let uid = SESSION_UID.load(Ordering::SeqCst);
+    let cwd = desk(index).map(|d| d.cwd.clone())?;
+    let name = format!("desk{}", index + 1);
+    let entry = Box::new(move || desk_shell(index, mem));
+    let pid = scheduler::spawn_suspended(&name, entry)?;
+    scheduler::set_uid(pid, uid);
+    if let Some(d) = desk(index) {
+        d.shell = pid;
+        d.fg = None;
+        d.cwd = cwd;
+        if focused() == index {
+            scheduler::resume(pid);
+        }
+    }
+    Some(pid)
 }

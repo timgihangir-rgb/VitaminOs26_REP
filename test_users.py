@@ -170,6 +170,34 @@ def screen(s):
     return "\n".join(lines)
 
 
+def wait_screen(s, text, timeout=20):
+    """Ждёт появления текста на экране, опрашивая дамп.
+
+    Проверка пароля — PBKDF2 на 100 000 итераций, под QEMU это заметно
+    дольше фиксированной паузы, поэтому ждём событие, а не время.
+    """
+    deadline = time.time() + timeout
+    scr = ""
+    while time.time() < deadline:
+        scr = screen(s)
+        if text in scr:
+            return scr
+        time.sleep(0.4)
+    return scr
+
+
+def wait_screen_count(s, text, count, timeout=25):
+    """Ждёт, пока текст встретится на экране не меньше count раз."""
+    deadline = time.time() + timeout
+    scr = ""
+    while time.time() < deadline:
+        scr = screen(s)
+        if scr.count(text) >= count:
+            return scr
+        time.sleep(0.4)
+    return scr
+
+
 def type_line(s, text, clear=True):
     """Чистит экран и выполняет команду.
 
@@ -319,19 +347,30 @@ def main():
               "после sudo права не сохранились")
 
         print("\n== adduser / removeuser ==")
+        # adduser и removeuser — псевдонимы sudouser. Без sudo программа сама
+        # просит пароль текущего пользователя; после трёх неудач запись не
+        # создаётся.
         type_line(s, "adduser carol")
-        check("needs administrator rights" in screen(s),
-              "adduser без sudo отказывает")
+        check("password for" in screen(s),
+              "adduser без sudo спрашивает пароль (sudouser)")
+        for _ in range(3):
+            send_text(s, "wrong\n")
+            time.sleep(0.8)
+        scr = wait_screen(s, "3 incorrect password attempts")
+        check("3 incorrect password attempts" in scr,
+              "неверный пароль не даёт создать запись")
+        check("carol:1002" not in scr, "запись carol не создана")
         send_text(s, "clear\n")
         time.sleep(1.2)
         type_line(s, "sudo adduser carol", clear=False)
         send_text(s, TIM[1] + "\n")
-        time.sleep(2)
+        scr = wait_screen(s, "New password for carol")
+        check("New password for carol" in scr,
+              "sudo adduser спросил пароль новой записи")
         send_text(s, "carolpass\n")
-        time.sleep(1.5)
+        wait_screen(s, "Retype password", timeout=10)
         send_text(s, "carolpass\n")
-        time.sleep(2.5)
-        scr = screen(s)
+        scr = wait_screen(s, "user carol created", timeout=15)
         if "user carol created" not in scr:
             print("--- экран после sudo adduser ---")
             print("\n".join(ln for ln in scr.splitlines() if ln.strip())[:800])
@@ -353,11 +392,17 @@ def main():
         time.sleep(1.2)
         type_line(s, "sudo removeuser carol", clear=False)
         send_text(s, TIM[1] + "\n")
-        time.sleep(2.5)
-        scr = screen(s)
+        scr = wait_screen(s, "user carol removed")
         check("user carol removed" in scr, "sudo removeuser удалил запись")
         type_line(s, "cat /etc/passwd")
         check("carol" not in screen(s), "записи carol больше нет")
+
+        print("\n== в /bin одна программа ==")
+        type_line(s, "ls /bin")
+        scr = screen(s)
+        check("sudouser" in scr, "в /bin есть sudouser")
+        check("adduser" not in scr and "removeuser" not in scr,
+              "отдельных adduser/removeuser в /bin больше нет")
 
         print("\n== root за консолью ==")
         # Выйти из сеанса и войти root'ом нельзя: root за консолью не пускаем.
@@ -409,10 +454,10 @@ def main():
             send_text(s, BOB[0] + "\n")
             time.sleep(0.9)
             send_text(s, "wrong-password\n")
-            time.sleep(2)
-        scr = screen(s)
+        scr = wait_screen_count(s, "Login incorrect", 3, timeout=35)
         check(scr.count("Login incorrect") == 3,
               "три раза показано 'Login incorrect'")
+        scr = wait_screen(s, "Too many attempts", timeout=15)
         check("Too many attempts" in scr, "после трёх попыток вход закрыт")
         check("System halted" in scr, "система остановлена")
         check(not PROMPT_RE.search(scr), "шелл не запущен")

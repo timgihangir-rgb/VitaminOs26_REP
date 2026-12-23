@@ -1,6 +1,6 @@
 //! Прерывания: GDT+TSS (double-fault IST), IDT, PIC (8259), PIT (таймер).
 //!
-//! После `init()` прерывания включены (sti). IRQ0 (таймер ~100 Гц) ведёт на
+//! После `init()` прерывания включены (sti). IRQ0 (таймер 1000 Гц) ведёт на
 //! asm-обработчик планировщика, все остальные IRQ замаскированы (клавиатура
 //! остаётся опрашиваемой). Исключения печатают сообщение и останавливают
 //! систему.
@@ -25,6 +25,7 @@ pub const USER_DS: u16 = 0x23; // index 4 | RPL 3
 
 const TIMER_IRQ_VECTOR: u8 = 0x20;
 const KEYBOARD_IRQ_VECTOR: u8 = 0x21;
+const MOUSE_IRQ_VECTOR: u8 = 0x2C;
 
 /// I/O permission bitmap: 65536 портов / 8 = 8192 байта.
 const IO_BITMAP_BYTES: usize = 8192;
@@ -222,6 +223,12 @@ fn init_idt() {
             .set_handler_addr(VirtAddr::new(crate::syscall::int80_entry_addr()))
             .set_privilege_level(PrivilegeLevel::Ring3);
     }
+    // Мышь нужна графической оболочке. Прерывание пока замаскировано в PIC —
+    // mouse::init() снимет маску после настройки контроллера.
+    unsafe {
+        idt[MOUSE_IRQ_VECTOR as usize]
+            .set_handler_addr(VirtAddr::new(crate::mouse::handler_addr()));
+    }
     idt.double_fault.set_handler_fn(double_fault_handler);
     idt.load();
 }
@@ -247,13 +254,19 @@ fn init_pic() {
     }
 }
 
-/// PIT, канал 0, ~100 Гц (делитель 11932).
+/// PIT, канал 0, 1000 Гц (делитель 1193): тик = 1 мс.
+///
+/// Частота выбрана ради отклика графики и ввода: цепочка «клавиша/мышь →
+/// клиент → композитор» просыпается по тику, и при 100 Гц одно движение
+/// стоило 10–20 мс ожидания независимо от скорости рендера. Все длительности
+/// в системе считаются от `scheduler::TICKS_PER_SEC`, поэтому смена частоты
+/// здесь и там меняется одной парой констант.
 fn init_pit() {
     unsafe {
         let mut cmd = Port::new(0x43);
         let mut data = Port::new(0x40);
         cmd.write(0x36u8); // ch0, lobyte/hibyte, mode 3, binary
-        let divisor: u16 = 11932;
+        let divisor: u16 = 1193; // 1_193_180 / 1193 ≈ 1000 Гц
         data.write((divisor & 0xFF) as u8);
         data.write((divisor >> 8) as u8);
     }
@@ -267,6 +280,7 @@ pub fn init() {
     // 8042 приводим в каноническое состояние ДО включения IRQ1: после GRUB
     // контроллер может стоять в командном режиме и молча глотать нажатия.
     crate::keyboard::controller_init();
+    crate::mouse::init();
     x86_64::instructions::interrupts::enable();
 }
 
