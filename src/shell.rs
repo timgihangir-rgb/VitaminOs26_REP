@@ -79,6 +79,106 @@ pub fn run_shell(
     }
 }
 
+/// Kernel-задача шелла, привязанная к TTY окна терминала.
+/// Вывод идёт через Writer::tty, ввод — через tty::read_line_kernel.
+pub fn run_tty_session(tty: u16, desk_index: u8) -> ! {
+    let mut writer = Writer::tty(tty);
+    let mem = crate::desk::session_mem().unwrap_or(crate::sysinfo::MemInfo {
+        total_usable: 0,
+        usable_regions: 0,
+    });
+    let vfs: &mut Vfs = unsafe { &mut *crate::scheduler::vfs_ptr() };
+    crate::tty::set_prompt_desk(desk_index);
+    let mut history = keyboard::History::with_limit(crate::config::keyboard_history_size());
+    loop {
+        write_prompt(&mut writer, desk_index);
+        let input = keyboard::read_line(&mut writer, &mut history);
+        if input.is_empty() {
+            continue;
+        }
+        if let Some(_g) = crate::scheduler::try_vfs_lock() {
+            append_history(vfs, input.as_str());
+        }
+        if input.trim() == "exit" {
+            break;
+        }
+        handle_command(input.as_str(), &mut writer, mem, vfs, desk_index);
+    }
+    crate::tty::session_ended(tty);
+    // Просто вернуться из замыкания нельзя: задача станет Finished, но её
+    // слот останется занятым до reap. Ждём, пока владелец TTY закроет её.
+    loop {
+        crate::scheduler::sleep_until(crate::scheduler::ticks() + 100);
+    }
+}
+
+/// Печатает приглашение шелла (общее для текстового и TTY-режима).
+/// В TTY-режиме `set_color` превращает VGA-атрибут в ANSI SGR.
+pub fn write_prompt(writer: &mut Writer, desk_index: u8) {
+    let show_desk = crate::config::shell_show_desk();
+    let show_user = crate::config::shell_show_user();
+    let show_host = crate::config::shell_show_host();
+    let show_path = crate::config::shell_show_path();
+    let show_layout = crate::config::shell_show_layout();
+    let show_symbol = crate::config::shell_show_symbol();
+    let color_default = crate::config::shell_color_default();
+
+    writer.set_color(color_default);
+    if show_desk {
+        writer.set_color(crate::config::shell_color_desk());
+        writer.write_string("[");
+        writer.set_color(crate::config::shell_color_user());
+        writer.write_string(alloc::format!("{}", desk_index + 1).as_str());
+        writer.set_color(crate::config::shell_color_desk());
+        writer.write_string("] ");
+    }
+    if show_user {
+        writer.set_color(crate::config::shell_color_user());
+        writer.write_string(crate::user::current_name().as_str());
+    }
+    if show_host {
+        writer.set_color(color_default);
+        writer.write_string(crate::config::shell_user_host_sep().as_str());
+        writer.set_color(crate::config::shell_color_host());
+        writer.write_string(crate::config::hostname().as_str());
+    }
+    if show_path {
+        let p = crate::scheduler::vfs_ptr();
+        if !p.is_null() {
+            if show_user || show_host {
+                writer.set_color(color_default);
+                let sep = if show_host {
+                    crate::config::shell_host_path_sep()
+                } else {
+                    crate::config::shell_user_host_sep()
+                };
+                writer.write_string(sep.as_str());
+            }
+            writer.set_color(crate::config::shell_color_path());
+            writer.write_string(unsafe { (*p).pwd() }.as_str());
+        }
+    }
+    if show_symbol {
+        writer.set_color(crate::config::shell_color_symbol());
+        let symbol = if crate::user::current_uid() == crate::user::ROOT_UID {
+            crate::config::shell_root_symbol()
+        } else {
+            crate::config::shell_user_symbol()
+        };
+        writer.write_string(symbol.as_str());
+    }
+    writer.set_color(color_default);
+    writer.write_string(" ");
+    // Активная раскладка. Метку печатаем только в русской: иначе
+    // приглашение в обычном случае длиннее на четыре символа ради
+    // информации, которой и так нет.
+    if show_layout && keyboard::layout_russian() {
+        writer.set_color(crate::config::shell_color_layout());
+        writer.write_string("[RU] ");
+        writer.set_color(color_default);
+    }
+}
+
 /// Одна сессия шелла. `can_exit` - это вложенная root-сессия `su`: набирать
 /// `exit` там осмысленно, в основной сессии - нет (иначе пропал бы вход).
 fn run_session(
@@ -90,68 +190,7 @@ fn run_session(
 ) {
     let mut history = keyboard::History::with_limit(crate::config::keyboard_history_size());
     loop {
-        // Приглашение собирается из /etc/vita.conf: какие части показывать,
-        // какими цветами и какими символами. Заводские значения повторяют
-        // прежний вид `[1] user@/path$ `.
-        let show_desk = crate::config::shell_show_desk();
-        let show_user = crate::config::shell_show_user();
-        let show_host = crate::config::shell_show_host();
-        let show_path = crate::config::shell_show_path();
-        let show_layout = crate::config::shell_show_layout();
-        let show_symbol = crate::config::shell_show_symbol();
-        let color_default = crate::config::shell_color_default();
-
-        writer.set_color(color_default);
-        if show_desk {
-            writer.set_color(crate::config::shell_color_desk());
-            writer.write_string("[");
-            writer.set_color(crate::config::shell_color_user());
-            writer.write_string(alloc::format!("{}", desk_index + 1).as_str());
-            writer.set_color(crate::config::shell_color_desk());
-            writer.write_string("] ");
-        }
-        if show_user {
-            writer.set_color(crate::config::shell_color_user());
-            writer.write_string(crate::user::current_name().as_str());
-        }
-        if show_host {
-            writer.set_color(color_default);
-            writer.write_string(crate::config::shell_user_host_sep().as_str());
-            writer.set_color(crate::config::shell_color_host());
-            writer.write_string(crate::config::hostname().as_str());
-        }
-        if show_path {
-            if show_user || show_host {
-                writer.set_color(color_default);
-                let sep = if show_host {
-                    crate::config::shell_host_path_sep()
-                } else {
-                    crate::config::shell_user_host_sep()
-                };
-                writer.write_string(sep.as_str());
-            }
-            writer.set_color(crate::config::shell_color_path());
-            writer.write_string(vfs.pwd().as_str());
-        }
-        if show_symbol {
-            writer.set_color(crate::config::shell_color_symbol());
-            let symbol = if crate::user::current_uid() == crate::user::ROOT_UID {
-                crate::config::shell_root_symbol()
-            } else {
-                crate::config::shell_user_symbol()
-            };
-            writer.write_string(symbol.as_str());
-        }
-        writer.set_color(color_default);
-        writer.write_string(" ");
-        // Активная раскладка. Метку печатаем только в русской: иначе
-        // приглашение в обычном случае длиннее на четыре символа ради
-        // информации, которой и так нет.
-        if show_layout && keyboard::layout_russian() {
-            writer.set_color(crate::config::shell_color_layout());
-            writer.write_string("[RU] ");
-            writer.set_color(color_default);
-        }
+        write_prompt(writer, desk_index);
         // Один кадр на всю команду: и весь её вывод, и новое приглашение
         // появляются вместе. Отрисовка на каждой строке означала бы, что
         // текст «печатается» на глазах — ровно то, чего здесь быть не должно.
@@ -192,12 +231,16 @@ fn run_session(
         // вывода — а дисковый ввод-вывод внутри команды отдаёт планировщик
         // — и текст поедет по строкам. Свой кадр шелт показывает один раз,
         // в конце команды.
-        crate::fb::set_quiet(true);
+        if !writer.is_tty() {
+            crate::fb::set_quiet(true);
+        }
         handle_command(input.as_str(), writer, mem, vfs, desk_index);
         // Вывод закончен: экран снова свободен. Пока он был занят, его
         // освобождали `exec::run_program` и `bg` — там, где экран переходит
         // к ring3-программе, которая рисует себя сама.
-        crate::fb::set_quiet(false);
+        if !writer.is_tty() {
+            crate::fb::set_quiet(false);
+        }
     }
 }
 
@@ -516,7 +559,9 @@ fn run_one(
         crate::user::set_current_uid(current);
         // Вернулись из вложенной сессии по exit: экран снова занят
         // родительской командой, она освободит его в конце своего вывода.
-        crate::fb::set_quiet(true);
+        if !writer.is_tty() {
+            crate::fb::set_quiet(true);
+        }
         let _g = crate::scheduler::vfs_lock();
         sync_if_configured();
         return true;

@@ -545,6 +545,10 @@ impl History {
         self.saved.clear();
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn up(&mut self, current_line: &str) -> Option<&str> {
         if self.entries.is_empty() {
             return None;
@@ -741,6 +745,9 @@ fn byte_index(s: &str, n: usize) -> usize {
 }
 
 pub fn read_line(writer: &mut Writer, history: &mut History) -> String {
+    if let Some(tty) = crate::scheduler::current_tty_opt() {
+        return crate::tty::read_line_kernel(tty, writer, history);
+    }
     let mut ed = LineEditor::new(writer);
     let mut shift = false;
     let mut ctrl = false;

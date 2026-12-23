@@ -15,6 +15,8 @@
 #ifndef VITAUSER_H
 #define VITAUSER_H
 
+#include "tty.h"
+
 /* ─── Адреса трамплинов (см. src/progabi.rs) ─────────────────────────── */
 #define TICKS_PTR   0x7800
 #define HLT_PTR     0x7808
@@ -42,7 +44,6 @@
 #define KILL_PTR      0x78E8
 #define SYSINFO_PTR   0x78F0
 #define SHELL_PTR     0x7958
-#define REAP_PTR      0x7960
 
 typedef unsigned long long (*fn_ticks)(void);
 
@@ -167,8 +168,88 @@ static void vu_init(unsigned int vga_offset) {
     vu_col = (vga_offset % (vu_cols * 2)) / 2;
 }
 
+/* ─── TTY-режим для программ из /bin ──────────────────────────────────────
+ * Первый вывод/ввод определяет, есть ли у задачи контролирующий TTY.
+ * Если SYS_WRITE вернул -1 — работаем по старому пути через 0xB8000. */
+static int vu_tty_mode = -1;  /* -1 unknown, 0 legacy, 1 tty */
+static char vu_cur_attr = -1;
+
+static void vu_tty_detect(void) {
+    if (vu_tty_mode < 0)
+        vu_tty_mode = (abi_write(1, "", 0) < 0) ? 0 : 1;
+}
+
+static unsigned int vu_cp1251_utf8(unsigned char b, char out[4]) {
+    unsigned int cp;
+    if (b == 0xA8) cp = 0x0401;
+    else if (b == 0xB8) cp = 0x0451;
+    else if (b >= 0xC0 && b <= 0xDF) cp = 0x0410 + (b - 0xC0);
+    else if (b >= 0xE0) cp = 0x0430 + (b - 0xE0);
+    else cp = b;
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    out[0] = (char)(0xE0 | (cp >> 12));
+    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+static void vu_tty_write(const char *s, unsigned int len, char attr) {
+    static const unsigned char ansi_to_vga[16] = {
+        0, 4, 2, 6, 1, 5, 3, 7, 8, 12, 10, 14, 9, 13, 11, 15
+    };
+    if (vu_cur_attr != attr) {
+        char seq[24];
+        unsigned int fg_idx = (unsigned int)attr & 0x0F;
+        unsigned int bg_idx = ((unsigned int)attr >> 4) & 0x0F;
+        unsigned int fg = 0, bg = 0, i, n = 0;
+        for (i = 0; i < 16; i++) {
+            if (ansi_to_vga[i] == fg_idx) fg = i;
+            if (ansi_to_vga[i] == bg_idx) bg = i;
+        }
+        seq[n++] = 0x1B; seq[n++] = '['; seq[n++] = '0'; seq[n++] = ';';
+        seq[n++] = '3';
+        seq[n++] = (char)('0' + (fg < 8 ? fg : fg - 8));
+        seq[n++] = ';';
+        seq[n++] = '4';
+        seq[n++] = (char)('0' + (bg < 8 ? bg : bg - 8));
+        seq[n++] = 'm';
+        vu_cur_attr = attr;
+        while (n > 0) {
+            long w = abi_write(1, seq, n);
+            if (w <= 0) break;
+            n -= (unsigned int)w;
+        }
+    }
+    while (len > 0) {
+        long w = abi_write(1, s, len);
+        if (w <= 0) break;
+        s += w;
+        len -= (unsigned int)w;
+    }
+}
+
 static void vu_put(char ch, char attr) {
-    volatile char *vga = (volatile char *)0xB8000;
+    volatile char *vga;
+    vu_tty_detect();
+    if (vu_tty_mode == 1) {
+        if ((unsigned char)ch >= 0x80) {
+            char u[4];
+            unsigned int n = vu_cp1251_utf8((unsigned char)ch, u);
+            vu_tty_write(u, n, attr);
+        } else {
+            vu_tty_write(&ch, 1, attr);
+        }
+        return;
+    }
+    vga = (volatile char *)0xB8000;
     if (ch == '\r') {
         vu_col = 0;
         return;
@@ -194,6 +275,41 @@ static void vu_put(char ch, char attr) {
 }
 
 static void vu_puts(const char *s, char attr) {
+    vu_tty_detect();
+    if (vu_tty_mode == 1) {
+        unsigned int i = 0;
+        while (s[i]) {
+            unsigned char c = (unsigned char)s[i];
+            unsigned int need, k, cp = 0;
+            int valid = 1;
+            if (c < 0x80) {
+                vu_tty_write(&s[i], 1, attr);
+                i++;
+                continue;
+            }
+            if (c >= 0xC2 && c <= 0xDF) { need = 1; cp = c & 0x1F; }
+            else if (c >= 0xE0 && c <= 0xEF) { need = 2; cp = c & 0x0F; }
+            else if (c >= 0xF0 && c <= 0xF4) { need = 3; cp = c & 0x07; }
+            else { need = 255; valid = 0; }
+            if (valid) {
+                for (k = 1; k <= need; k++) {
+                    unsigned char d = (unsigned char)s[i + k];
+                    if (d == 0 || (d & 0xC0) != 0x80) { valid = 0; break; }
+                    cp = (cp << 6) | (d & 0x3F);
+                }
+            }
+            if (valid) {
+                vu_tty_write(&s[i], need + 1, attr);
+                i += need + 1;
+            } else {
+                char u[4];
+                unsigned int n = vu_cp1251_utf8(c, u);
+                vu_tty_write(u, n, attr);
+                i++;
+            }
+        }
+        return;
+    }
     while (*s)
         vu_put(*s++, attr);
 }
@@ -278,6 +394,37 @@ static char vu_ascii(unsigned int sc, int shift) {
 static int vu_read_line(char *buf, int max, int echo) {
     int n = 0;
     int shift = 0;
+    vu_tty_detect();
+    if (vu_tty_mode == 1) {
+        unsigned long saved = (unsigned long)abi_tty_ioctl(0, TTY_IOCTL_GET_FLAGS, 0);
+        unsigned long flags = TTY_ICANON | TTY_ONLCR | (echo ? TTY_ECHO : 0);
+        if (abi_tty_ioctl(0, TTY_IOCTL_SET_FLAGS, flags) == 0) {
+            n = 0;
+            for (;;) {
+                char c = 0;
+                long r = abi_read(0, &c, 1);
+                if (r < 0)
+                    break;
+                if (r == 0)
+                    continue;
+                if (c == '\n' || c == '\r')
+                    break;
+                if (c == 0x03) { /* Ctrl+C: отмена ввода без зависания */
+                    abi_write(1, "^C\r\n", 4);
+                    n = 0;
+                    buf[0] = '\0';
+                    abi_tty_ioctl(0, TTY_IOCTL_SET_FLAGS, saved);
+                    return 0;
+                }
+                if (n < max - 1)
+                    buf[n++] = c;
+            }
+            buf[n] = '\0';
+            abi_tty_ioctl(0, TTY_IOCTL_SET_FLAGS, saved);
+            return n;
+        }
+        /* Если ioctl не удался — откат на legacy-ввод. */
+    }
     for (;;) {
         /* Ждём клавишу. Раньше здесь кручился `abi_ticks()` — плотный цикл
          * системных вызовов, который жёг CPU вместо сна; `abi_hlt` отдаёт

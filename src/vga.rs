@@ -243,10 +243,59 @@ fn gc_write(idx: u8, val: u8) {
     outb(0x3CF, val);
 }
 
+/// Заглавная буква CP1251 (0xA8, 0xC0..0xDF) в Unicode.
+pub fn cp1251_to_unicode(byte: u8) -> u32 {
+    match byte {
+        0xA8 => 0x0401,
+        0xB8 => 0x0451,
+        0xC0..=0xDF => 0x0410 + (byte - 0xC0) as u32,
+        0xE0..=0xFF => 0x0430 + (byte - 0xE0) as u32,
+        _ => byte as u32,
+    }
+}
+
+/// Обратное преобразование Unicode -> байт CP1251 (0 — нет глифа).
+pub fn unicode_to_cp1251(cp: u32) -> u8 {
+    match cp {
+        0x0401 => 0xA8,
+        0x0451 => 0xB8,
+        0x0410..=0x042F => 0xC0 + (cp - 0x0410) as u8,
+        0x0430..=0x044F => 0xE0 + (cp - 0x0430) as u8,
+        0x20..=0x7E | 0xA0..=0xFF => cp as u8,
+        _ => 0,
+    }
+}
+
+/// Индекс VGA-палитры -> индекс ANSI (совпадает с gfx_vga в gfx.h).
+const ANSI_TO_VGA: [u8; 16] = [0, 4, 2, 6, 1, 5, 3, 7, 8, 12, 10, 14, 9, 13, 11, 15];
+
+fn vga_to_ansi(idx: u8) -> Option<u8> {
+    ANSI_TO_VGA.iter().position(|&v| v == idx).map(|i| i as u8)
+}
+
+fn cp1251_byte_to_utf8(byte: u8) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    let cp = cp1251_to_unicode(byte);
+    let ch = core::char::from_u32(cp).unwrap_or('?');
+    let s = ch.encode_utf8(&mut out);
+    let mut fixed = [0u8; 4];
+    fixed[..s.len()].copy_from_slice(s.as_bytes());
+    fixed
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriterBackend {
+    Vga,
+    Tty(u16),
+}
+
 pub struct Writer {
     column_position: usize,
     row_position: usize,
     color_code: u8,
+    backend: WriterBackend,
+    /// Последний отправленный в TTY SGR, чтобы не слать его на каждый символ.
+    last_ansi: u32,
 }
 
 impl Writer {
@@ -255,14 +304,65 @@ impl Writer {
             column_position: 0,
             row_position: 0,
             color_code: COLOR_LIGHT_GREEN,
+            backend: WriterBackend::Vga,
+            last_ansi: 0,
+        }
+    }
+
+    /// Writer, направляющий UTF-8 вывод в TTY (графический шелл).
+    pub fn tty(id: u16) -> Writer {
+        Writer {
+            column_position: 0,
+            row_position: 0,
+            color_code: COLOR_LIGHT_GREEN,
+            backend: WriterBackend::Tty(id),
+            last_ansi: 0,
+        }
+    }
+
+    pub fn is_tty(&self) -> bool {
+        matches!(self.backend, WriterBackend::Tty(_))
+    }
+
+    fn tty_write(&mut self, bytes: &[u8]) {
+        let WriterBackend::Tty(id) = self.backend else { return };
+        let mut done = 0usize;
+        while done < bytes.len() {
+            match crate::tty::slave_write(id, &bytes[done..]) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(_) => break,
+            }
         }
     }
 
     pub fn set_color(&mut self, color: u8) {
         self.color_code = color;
+        if let WriterBackend::Tty(_) = self.backend {
+            let fg = vga_to_ansi(color & 0x0F).unwrap_or(7);
+            let bg = vga_to_ansi((color >> 4) & 0x0F).unwrap_or(0);
+            let fg_code = if fg < 8 { 30 + fg } else { 90 + fg - 8 };
+            let bg_code = if bg < 8 { 40 + bg } else { 100 + bg - 8 };
+            let sgr = (fg_code as u32) | ((bg_code as u32) << 8);
+            if sgr != self.last_ansi {
+                self.last_ansi = sgr;
+                let seq = alloc::format!("\x1b[0;{};{}m", fg_code, bg_code);
+                self.tty_write(seq.as_bytes());
+            }
+        }
     }
 
     pub fn write_byte(&mut self, byte: u8) {
+        if let WriterBackend::Tty(_) = self.backend {
+            if byte == b'\n' {
+                self.tty_write(&[b'\n']);
+            } else if byte >= 0x80 {
+                self.tty_write(&cp1251_byte_to_utf8(byte));
+            } else {
+                self.tty_write(&[byte]);
+            }
+            return;
+        }
         match byte {
             b'\n' => {
                 self.new_line();
@@ -323,6 +423,10 @@ impl Writer {
     }
 
     pub fn write_string(&mut self, s: &str) {
+        if matches!(self.backend, WriterBackend::Tty(_)) {
+            self.tty_write(s.as_bytes());
+            return;
+        }
         for c in s.chars() {
             if c == '\n' {
                 self.write_byte(b'\n');
@@ -341,10 +445,16 @@ impl Writer {
     /// шелле, перерисовка полноэкранного режима, нажатая клавиша в редакторе
     /// строки.
     pub fn sync(&mut self) {
-        crate::fb::flush();
+        if !self.is_tty() {
+            crate::fb::flush();
+        }
     }
 
     pub fn clear_screen(&mut self) {
+        if let WriterBackend::Tty(_) = self.backend {
+            self.tty_write(b"\x1b[2J\x1b[H");
+            return;
+        }
         unsafe {
             for row in 0..screen_rows() {
                 for col in 0..screen_cols() {
@@ -363,6 +473,7 @@ impl Writer {
     }
 
     pub fn ensure_lines_available(&mut self, needed: usize) {
+        if self.is_tty() { return; }
         if needed >= screen_rows() {
             for _ in 0..screen_rows() {
                 self.scroll_up();
@@ -385,7 +496,7 @@ impl Writer {
     /// Прокручивает экран вверх на `n` строк, поднимая позицию вывода.
     /// Нужно редактору строки, который сам следит, где на экране его текст.
     pub fn scroll_up_by(&mut self, n: usize) {
-        if n == 0 {
+        if self.is_tty() || n == 0 {
             return;
         }
         for _ in 0..n {
@@ -399,6 +510,7 @@ impl Writer {
     /// редактор строки рисует текст по своему собственному отсчёту от
     /// начала ввода (промпт может начинаться с середины экрана).
     pub fn put(&mut self, row: usize, col: usize, byte: u8) {
+        if self.is_tty() { return; }
         if row >= screen_rows() || col >= screen_cols() {
             return;
         }
@@ -421,6 +533,35 @@ impl Writer {
     /// Отдельный метод, а не `write_string`: там вход — `&str`, и
     /// невалидный UTF-8 там уже не разобрать.
     pub fn write_raw_text(&mut self, data: &[u8]) {
+        if matches!(self.backend, WriterBackend::Tty(_)) {
+            let mut rest = data;
+            loop {
+                match core::str::from_utf8(rest) {
+                    Ok(s) => {
+                        self.tty_write(s.as_bytes());
+                        return;
+                    }
+                    Err(e) => {
+                        let (good, bad) = rest.split_at(e.valid_up_to());
+                        self.tty_write(good);
+                        match e.error_len() {
+                            None => {
+                                for &b in bad {
+                                    self.tty_write(&cp1251_byte_to_utf8(b));
+                                }
+                                return;
+                            }
+                            Some(n) => {
+                                for &b in &bad[..n] {
+                                    self.tty_write(&cp1251_byte_to_utf8(b));
+                                }
+                                rest = &bad[n..];
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut rest = data;
         loop {
             match core::str::from_utf8(rest) {
@@ -458,6 +599,11 @@ impl Writer {
     /// Пишет один символ Unicode в текущую позицию вывода, переведя его в
     /// байт кодовой страницы. Эхо ввода (`linein`) идёт через неё.
     pub fn write_char(&mut self, c: char) {
+        if matches!(self.backend, WriterBackend::Tty(_)) {
+            let mut buf = [0u8; 4];
+            self.tty_write(c.encode_utf8(&mut buf).as_bytes());
+            return;
+        }
         self.write_byte(code_page(c));
     }
 
@@ -471,6 +617,7 @@ impl Writer {
     /// Затирает пробелами прямоугольник `rows` x `cols`, отсчёт от (row, col).
     /// Позиция вывода не меняется — её ставит вызывающий.
     pub fn fill_rect(&mut self, row: usize, col: usize, rows: usize, cols: usize) {
+        if self.is_tty() { return; }
         for r in 0..rows {
             let rr = row + r;
             if rr >= screen_rows() {
@@ -501,6 +648,11 @@ impl Writer {
     }
 
     pub fn set_cursor(&mut self, row: usize, col: usize) {
+        if let WriterBackend::Tty(_) = self.backend {
+            let seq = alloc::format!("\x1b[{};{}H", row + 1, col + 1);
+            self.tty_write(seq.as_bytes());
+            return;
+        }
         // Раньше значения принимались без проверки: set_cursor(33, ...) на
         // экране 80x25 означал прямую запись в VGA_BUFFER далеко за пределами
         // его реальных 8000 байт - undefined behavior, потенциальный источник
@@ -526,6 +678,8 @@ impl Writer {
             row_position: (pos / screen_cols()).min(screen_rows() - 1),
             column_position: pos % screen_cols(),
             color_code: COLOR_LIGHT_GREEN,
+            backend: WriterBackend::Vga,
+            last_ansi: 0,
         }
     }
 }

@@ -47,6 +47,7 @@ mod splash;
 mod syscall;
 mod sysinfo;
 mod tasks;
+mod tty;
 mod usb;
 mod user;
 mod vfs;

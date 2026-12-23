@@ -73,6 +73,14 @@ pub const KBTRANSLATE_PTR: usize = 0x7950;
 pub const SHELL_PTR: usize = 0x7958;
 /// Освобождение слота завершившейся задачи.
 pub const REAP_PTR: usize = 0x7960;
+pub const READ_PTR: usize = 0x7968;
+pub const WRITE_PTR: usize = 0x7970;
+pub const TTY_OPEN_PTR: usize = 0x7978;
+pub const TTY_CLOSE_PTR: usize = 0x7980;
+pub const TTY_POLL_PTR: usize = 0x7988;
+pub const TTY_READ_PTR: usize = 0x7990;
+pub const TTY_WRITE_PTR: usize = 0x7998;
+pub const TTY_IOCTL_PTR: usize = 0x79A0;
 
 /// Публикует сетку для ring 3. Зовёт композитор (и `exec` — на случай
 /// запуска программы до того, как сетка посчитана).
@@ -146,6 +154,14 @@ pub const HOTKEY_STUB: usize = 0x7308;
 pub const KBTRANSLATE_STUB: usize = 0x7310;
 pub const SHELL_STUB: usize = 0x7318;
 pub const REAP_STUB: usize = 0x7320;
+pub const READ_STUB: usize = 0x7328;
+pub const WRITE_STUB: usize = 0x7330;
+pub const TTY_OPEN_STUB: usize = 0x7338;
+pub const TTY_CLOSE_STUB: usize = 0x7340;
+pub const TTY_POLL_STUB: usize = 0x7348;
+pub const TTY_READ_STUB: usize = 0x7350;
+pub const TTY_WRITE_STUB: usize = 0x7358;
+pub const TTY_IOCTL_STUB: usize = 0x7360;
 
 const SYS_TICKS: usize = 0;
 const SYS_HLT: usize = 1;
@@ -191,6 +207,14 @@ const SYS_HOTKEY: usize = 53;
 const SYS_KBTRANSLATE: usize = 54;
 const SYS_SHELL: usize = 55;
 const SYS_REAP: usize = 56;
+const SYS_READ: usize = 57;
+const SYS_WRITE: usize = 58;
+const SYS_TTY_OPEN: usize = 59;
+const SYS_TTY_CLOSE: usize = 60;
+const SYS_TTY_POLL: usize = 61;
+const SYS_TTY_READ: usize = 62;
+const SYS_TTY_WRITE: usize = 63;
+const SYS_TTY_IOCTL: usize = 64;
 
 fn store_pointer(at: usize, f: usize) {
     unsafe {
@@ -268,6 +292,14 @@ pub fn install() {
     write_stub(KBTRANSLATE_STUB, SYS_KBTRANSLATE, true);
     write_stub(SHELL_STUB, SYS_SHELL, true);
     write_stub(REAP_STUB, SYS_REAP, true);
+    write_stub(READ_STUB, SYS_READ, true);
+    write_stub(WRITE_STUB, SYS_WRITE, true);
+    write_stub(TTY_OPEN_STUB, SYS_TTY_OPEN, true);
+    write_stub(TTY_CLOSE_STUB, SYS_TTY_CLOSE, true);
+    write_stub(TTY_POLL_STUB, SYS_TTY_POLL, true);
+    write_stub(TTY_READ_STUB, SYS_TTY_READ, true);
+    write_stub(TTY_WRITE_STUB, SYS_TTY_WRITE, true);
+    write_stub(TTY_IOCTL_STUB, SYS_TTY_IOCTL, true);
 
     store_pointer(TICKS_PTR, TICKS_STUB);
     store_pointer(HLT_PTR, HLT_STUB);
@@ -312,4 +344,12 @@ pub fn install() {
     store_pointer(KBTRANSLATE_PTR, KBTRANSLATE_STUB);
     store_pointer(SHELL_PTR, SHELL_STUB);
     store_pointer(REAP_PTR, REAP_STUB);
+    store_pointer(READ_PTR, READ_STUB);
+    store_pointer(WRITE_PTR, WRITE_STUB);
+    store_pointer(TTY_OPEN_PTR, TTY_OPEN_STUB);
+    store_pointer(TTY_CLOSE_PTR, TTY_CLOSE_STUB);
+    store_pointer(TTY_POLL_PTR, TTY_POLL_STUB);
+    store_pointer(TTY_READ_PTR, TTY_READ_STUB);
+    store_pointer(TTY_WRITE_PTR, TTY_WRITE_STUB);
+    store_pointer(TTY_IOCTL_PTR, TTY_IOCTL_STUB);
 }

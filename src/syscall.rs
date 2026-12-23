@@ -164,6 +164,14 @@ pub const SYS_KBTRANSLATE: usize = 54;
 pub const SYS_SHELL: usize = 55;
 /// reap(pid) -> 0 / -1. Освобождает слот завершившейся задачи.
 pub const SYS_REAP: usize = 56;
+pub const SYS_READ: usize = 57;
+pub const SYS_WRITE: usize = 58;
+pub const SYS_TTY_OPEN: usize = 59;
+pub const SYS_TTY_CLOSE: usize = 60;
+pub const SYS_TTY_POLL: usize = 61;
+pub const SYS_TTY_READ: usize = 62;
+pub const SYS_TTY_WRITE: usize = 63;
+pub const SYS_TTY_IOCTL: usize = 64;
 
 global_asm!(
     ".global int80_entry",
@@ -711,7 +719,12 @@ extern "C" fn sys_exec(regs: *mut u64) {
         Some(pid) => {
             // Ребёнок становится передним планом стола: Ctrl+C должен
             // доставать команду, а не ждущий sudouser.
-            crate::desk::set_fg(pid);
+            let tty = crate::scheduler::current_tty();
+            if tty == crate::tty::TTY_NONE {
+                crate::desk::set_fg(pid);
+            } else {
+                crate::tty::set_fg(tty, pid);
+            }
             set_result(regs, pid as u64);
         }
         None => set_result(regs, -1i64 as u64),
@@ -888,6 +901,56 @@ extern "C" fn sys_shell(regs: *mut u64) {
         }
         _ => set_result(regs, -1i64 as u64),
     }
+}
+
+fn tty_id_for_ioctl(id: u16) -> Option<u16> {
+    if id == 0 {
+        crate::scheduler::current_tty_opt()
+    } else if crate::tty::owner_of(id) == Some(crate::scheduler::current_pid()) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+extern "C" fn sys_tty_ioctl(regs: *mut u64) {
+    let id = unsafe { *regs.add(10) } as u16;
+    let cmd = unsafe { *regs.add(11) } as u32;
+    let arg = unsafe { *regs.add(12) };
+    let r = match cmd {
+        1 => {
+            if crate::tty::owner_of(id) == Some(crate::scheduler::current_pid())
+                && crate::tty::set_winsize(id, (arg & 0xFFFF) as u16, ((arg >> 16) & 0xFFFF) as u16)
+            {
+                0i64
+            } else {
+                -1
+            }
+        }
+        2 => match tty_id_for_ioctl(id) {
+            Some(t) => match crate::tty::get_winsize(t) {
+                Some((c, r)) => {
+                    if !user_range_ok(arg, 4) {
+                        -1
+                    } else {
+                        unsafe { (arg as *mut u32).write_volatile((c as u32) | ((r as u32) << 16)) };
+                        0
+                    }
+                }
+                None => -1,
+            },
+            None => -1,
+        },
+        3 => tty_id_for_ioctl(id)
+            .and_then(crate::tty::get_flags)
+            .map_or(-1, |f| f as i64),
+        4 => match tty_id_for_ioctl(id) {
+            Some(t) if crate::tty::set_flags(t, arg as u32) => 0,
+            _ => -1,
+        },
+        _ => -1,
+    };
+    set_result(regs, r as u64);
 }
 
 /// Диспетчер системных вызовов. Вызывается из asm `int80_entry` с rdi =
@@ -1197,6 +1260,127 @@ pub extern "C" fn syscall_dispatch(regs: *mut u64) -> usize {
             set_result(regs, r as u64);
             0
         }
+        SYS_READ => {
+            let fd = unsafe { *regs.add(10) };
+            let buf = unsafe { *regs.add(11) };
+            let len = (unsafe { *regs.add(12) }).min(65536) as usize;
+            let r = if fd != 0 || len == 0 || !user_range_ok(buf, len) {
+                -1i64
+            } else {
+                match crate::scheduler::current_tty_opt() {
+                    None => -1,
+                    Some(tty) => {
+                        let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
+                        match crate::tty::slave_read(tty, out, true) {
+                            Ok(n) => n as i64,
+                            Err(e) => e,
+                        }
+                    }
+                }
+            };
+            set_result(regs, r as u64);
+            0
+        }
+        SYS_WRITE => {
+            let fd = unsafe { *regs.add(10) };
+            let buf = unsafe { *regs.add(11) };
+            let len = (unsafe { *regs.add(12) }).min(65536) as usize;
+            let r = if fd != 1 && fd != 2 {
+                -1i64
+            } else if len == 0 {
+                // Сигнал «есть ли TTY» для vu_detect_tty в vitauser.h.
+                match crate::scheduler::current_tty_opt() {
+                    Some(_) => 0,
+                    None => -1,
+                }
+            } else if !user_range_ok(buf, len) {
+                -1i64
+            } else {
+                match crate::scheduler::current_tty_opt() {
+                    None => -1,
+                    Some(tty) => {
+                        let data = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
+                        match crate::tty::slave_write(tty, data) {
+                            Ok(n) => n as i64,
+                            Err(e) => e,
+                        }
+                    }
+                }
+            };
+            set_result(regs, r as u64);
+            0
+        }
+        SYS_TTY_OPEN => {
+            // Трамплины installing каждый раз, чтобы новые задачи видели их.
+            crate::progabi::install();
+            let r = match crate::tty::open(
+                crate::scheduler::current_pid(),
+                crate::user::current_uid(),
+            ) {
+                Some(id) => id as i64,
+                None => -1,
+            };
+            set_result(regs, r as u64);
+            0
+        }
+        SYS_TTY_CLOSE => {
+            let id = unsafe { *regs.add(10) } as u16;
+            let r = if crate::tty::owner_of(id) == Some(crate::scheduler::current_pid())
+                && crate::tty::close(id)
+            {
+                0i64
+            } else {
+                -1
+            };
+            set_result(regs, r as u64);
+            0
+        }
+        SYS_TTY_POLL => {
+            let id = unsafe { *regs.add(10) } as u16;
+            let r = if crate::tty::owner_of(id) == Some(crate::scheduler::current_pid()) {
+                crate::tty::poll(id) as i64
+            } else {
+                -1
+            };
+            set_result(regs, r as u64);
+            0
+        }
+        SYS_TTY_READ => {
+            let id = unsafe { *regs.add(10) } as u16;
+            let buf = unsafe { *regs.add(11) };
+            let len = (unsafe { *regs.add(12) }).min(65536) as usize;
+            let r = if crate::tty::owner_of(id) != Some(crate::scheduler::current_pid())
+                || len == 0
+                || !user_range_ok(buf, len)
+            {
+                -1i64
+            } else {
+                let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
+                crate::tty::master_read(id, out) as i64
+            };
+            set_result(regs, r as u64);
+            0
+        }
+        SYS_TTY_WRITE => {
+            let id = unsafe { *regs.add(10) } as u16;
+            let buf = unsafe { *regs.add(11) };
+            let len = (unsafe { *regs.add(12) }).min(65536) as usize;
+            let r = if crate::tty::owner_of(id) != Some(crate::scheduler::current_pid())
+                || len == 0
+                || !user_range_ok(buf, len)
+            {
+                -1i64
+            } else {
+                let data = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
+                crate::tty::master_write(id, data) as i64
+            };
+            set_result(regs, r as u64);
+            0
+        }
+        SYS_TTY_IOCTL => {
+            sys_tty_ioctl(regs);
+            0
+        }
         SYS_IOPERM => {
             let r = if crate::user::current_uid() != crate::user::ROOT_UID {
                 -1i64 as u64
@@ -1314,6 +1498,7 @@ pub extern "C" fn syscall_dispatch(regs: *mut u64) -> usize {
             0
         }
         SYS_EXIT => {
+            crate::tty::on_task_exit(crate::scheduler::current_pid());
             crate::scheduler::exit_current();
             1
         }

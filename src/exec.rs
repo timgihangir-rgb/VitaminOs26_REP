@@ -24,6 +24,11 @@ fn dbg(msg: &str) {
 /// Переключение рабочих столов (Ctrl+Shift+1..4) здесь не прерывает
 /// ожидание — стол меняется, а программа просто засыпает вместе с ним.
 fn foreground_poll(_pid: usize) -> bool {
+    // В TTY-режиме Ctrl+C приходит байтом 0x03 через line discipline,
+    // которая сама убиваетforeground-процесс; глобальный hotkey не трогаем.
+    if crate::scheduler::current_tty() != crate::tty::TTY_NONE {
+        return false;
+    }
     if crate::keyboard::take_hotkey(crate::keyboard::HOTKEY_CTRL_C) {
         return true;
     }
@@ -182,7 +187,10 @@ pub fn run_program(writer: &mut Writer, args: &[&str], mem: sysinfo::MemInfo) ->
 
         // Клавиатура: сбрасываем буфер сканкодов, чтобы foreground-программа не
         // получила остатки (break-коды Enter и т.п.) от командной строки шелла.
-        crate::keyboard::flush();
+        let tty = scheduler::current_tty();
+        if tty == crate::tty::TTY_NONE {
+            crate::keyboard::flush();
+        }
 
         crate::progabi::install();
 
@@ -204,16 +212,24 @@ pub fn run_program(writer: &mut Writer, args: &[&str], mem: sysinfo::MemInfo) ->
         };
 
         dbg("exec: spawned, waiting");
-        crate::desk::set_fg(pid);
-        // Экран отдаём программе: она пишет в 0xB8000 напрямую и показать
-        // себя может только композитор (`fb::tick`), а он молчит, пока экран
-        // занят выводом шелла.
-        crate::fb::set_quiet(false);
+        if tty == crate::tty::TTY_NONE {
+            crate::desk::set_fg(pid);
+            // Экран отдаём программе: она пишет в 0xB8000 напрямую и показать
+            // себя может только композитор (`fb::tick`), а он молчит, пока экран
+            // занят выводом шелла.
+            crate::fb::set_quiet(false);
+        } else {
+            crate::tty::set_fg(tty, pid);
+        }
         let interrupted = scheduler::wait_for_polled(pid, foreground_poll);
-        // Шелл забирает экран обратно: то, что он напишет дальше, должно
-        // появиться одним кадром.
-        crate::fb::set_quiet(true);
-        crate::desk::clear_fg();
+        if tty == crate::tty::TTY_NONE {
+            // Шелл забирает экран обратно: то, что он напишет дальше, должно
+            // появиться одним кадром.
+            crate::fb::set_quiet(true);
+            crate::desk::clear_fg();
+        } else {
+            crate::tty::set_fg(tty, scheduler::current_pid());
+        }
         dbg("exec: wait done");
 
         if interrupted {

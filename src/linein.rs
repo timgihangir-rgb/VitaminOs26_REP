@@ -30,6 +30,9 @@ pub fn read_line_cancelable(writer: &mut Writer, echo: bool) -> Option<String> {
 }
 
 fn read_line_inner(writer: &mut Writer, echo: bool) -> Option<String> {
+    if let Some(tty) = crate::scheduler::current_tty_opt() {
+        return Some(crate::tty::read_line_password(tty, writer, echo));
+    }
     let mut out = String::new();
     loop {
         match crate::keyboard::read_key() {

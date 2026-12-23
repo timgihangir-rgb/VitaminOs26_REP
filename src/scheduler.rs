@@ -102,6 +102,10 @@ struct Task {
     /// Код возврата, записанный программой в progabi::EXIT_CODE перед выходом.
     /// Читается до reap (после reap слот уже пуст).
     exit_code: i32,
+    /// Контролирующий TTY задачи (TTY_NONE для текстового шелла).
+    tty: u16,
+    /// PID родителя (для диагностики и дерева сессий).
+    parent: usize,
     #[allow(dead_code)]
     stack: Box<[u8]>,
 }
@@ -292,6 +296,8 @@ pub fn init() {
             suspended: false,
             uid: crate::user::ROOT_UID,
             exit_code: 0,
+            tty: crate::tty::TTY_NONE,
+            parent: 0,
             stack,
         });
         CURRENT.store(0, Ordering::SeqCst);
@@ -384,6 +390,40 @@ pub fn current_pid() -> usize {
     CURRENT.load(Ordering::SeqCst)
 }
 
+pub fn current_tty() -> u16 {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let cur = CURRENT.load(Ordering::SeqCst);
+        TASKS.get(cur)
+            .and_then(|t| t.as_ref())
+            .map_or(crate::tty::TTY_NONE, |t| t.tty)
+    })
+}
+
+pub fn current_tty_opt() -> Option<u16> {
+    let t = current_tty();
+    if t == crate::tty::TTY_NONE { None } else { Some(t) }
+}
+
+pub fn task_tty(pid: usize) -> u16 {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        TASKS.get(pid)
+            .and_then(|t| t.as_ref())
+            .map_or(crate::tty::TTY_NONE, |t| t.tty)
+    })
+}
+
+pub fn set_task_tty(pid: usize, tty: u16) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        match TASKS.get_mut(pid).and_then(|t| t.as_mut()) {
+            Some(t) => {
+                t.tty = tty;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
 /// Число активных задач (для sysinfo/meminfo).
 pub fn task_count() -> usize {
     unsafe { TASKS.iter().filter(|s| s.is_some()).count() }
@@ -456,6 +496,19 @@ pub fn spawn_suspended(name: &str, entry: Box<dyn FnOnce()>) -> Option<usize> {
     spawn_flagged(name, entry, true)
 }
 
+/// Запускает kernel-задачу с явно привязанным TTY (шелл-сессия терминала).
+pub fn spawn_kernel_with_tty(
+    name: &str,
+    uid: u16,
+    tty: u16,
+    entry: Box<dyn FnOnce()>,
+) -> Option<usize> {
+    let pid = spawn(name, entry)?;
+    set_uid(pid, uid);
+    set_task_tty(pid, tty);
+    Some(pid)
+}
+
 fn spawn_flagged(name: &str, entry: Box<dyn FnOnce()>, suspended: bool) -> Option<usize> {
     // Создание задачи атомарно против тиков: гонки спавна с вытеснением
     // приводили к порче контекстов (см. bigtodo, zero-writer).
@@ -466,6 +519,12 @@ fn spawn_flagged(name: &str, entry: Box<dyn FnOnce()>, suspended: bool) -> Optio
 }
 
 fn spawn_inner(name: &str, entry: Box<dyn FnOnce()>, suspended: bool) -> Option<usize> {
+    let (parent, tty) = x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let cur = CURRENT.load(Ordering::SeqCst);
+        TASKS.get(cur)
+            .and_then(|t| t.as_ref())
+            .map_or((0, crate::tty::TTY_NONE), |t| (cur, t.tty))
+    });
     let idx = x86_64::instructions::interrupts::without_interrupts(|| unsafe {
         (1..MAX_TASKS).find(|&i| TASKS[i].is_none())
     })?;
@@ -523,6 +582,8 @@ fn spawn_inner(name: &str, entry: Box<dyn FnOnce()>, suspended: bool) -> Option<
         suspended,
         uid: crate::user::ROOT_UID,
         exit_code: 0,
+        tty,
+        parent,
         stack,
     };
 
@@ -569,6 +630,12 @@ fn spawn_user_inner(
     rdx_val: u64,
     uid: u16,
 ) -> Option<usize> {
+    let (parent, tty) = x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let cur = CURRENT.load(Ordering::SeqCst);
+        TASKS.get(cur)
+            .and_then(|t| t.as_ref())
+            .map_or((0, crate::tty::TTY_NONE), |t| (cur, t.tty))
+    });
     let idx = x86_64::instructions::interrupts::without_interrupts(|| unsafe {
         (1..MAX_TASKS).find(|&i| TASKS[i].is_none())
     })?;
@@ -627,6 +694,8 @@ fn spawn_user_inner(
         suspended: false,
         uid,
         exit_code: 0,
+        tty,
+        parent,
         stack,
     };
 
@@ -661,6 +730,9 @@ pub fn kill(pid: usize) -> bool {
     SCHED_FROZEN.fetch_add(1, Ordering::SeqCst);
     let r = kill_inner(pid);
     SCHED_FROZEN.fetch_sub(1, Ordering::SeqCst);
+    if r {
+        crate::tty::on_task_exit(pid);
+    }
     r
 }
 
@@ -712,6 +784,9 @@ pub fn reap(pid: usize) -> bool {
     SCHED_FROZEN.fetch_add(1, Ordering::SeqCst);
     let r = reap_inner(pid);
     SCHED_FROZEN.fetch_sub(1, Ordering::SeqCst);
+    if r {
+        crate::tty::on_task_exit(pid);
+    }
     r
 }
 
@@ -934,6 +1009,7 @@ pub fn exit_current() {
 /// помечает задачу завершённой, будит шелл и через `schedule` iretq'ом
 /// переключается на следующую задачу (аналогично пути switch_away в int80).
 pub fn user_fault_exit() -> ! {
+    crate::tty::on_task_exit(current_pid());
     exit_current();
     unsafe {
         core::arch::asm!(
