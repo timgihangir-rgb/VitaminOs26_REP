@@ -37,6 +37,7 @@ typedef unsigned int (*fn_kbtranslate)(unsigned int);
 
 /* Маска горячих клавиш, которые клавиатура забирает у строки ввода. */
 #define HOTKEY_CTRL_C 1u
+#define HOTKEY_DESK   2u
 
 struct gfx_info {
     unsigned int width, height, bpp, active;

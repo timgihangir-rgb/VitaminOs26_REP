@@ -243,10 +243,12 @@ pub fn run_program(writer: &mut Writer, args: &[&str], mem: sysinfo::MemInfo) ->
             LAST_EXIT = core::ptr::read_volatile(crate::progabi::EXIT_CODE as *const i32);
         }
 
-        let exit_row = unsafe { core::ptr::read_volatile(0x708C as *const i32) };
-        if exit_row >= 0 {
-            let exit_col = unsafe { core::ptr::read_volatile(0x7090 as *const i32) };
-            writer.set_cursor(exit_row as usize, exit_col as usize);
+        if tty == crate::tty::TTY_NONE {
+            let exit_row = unsafe { core::ptr::read_volatile(0x708C as *const i32) };
+            if exit_row >= 0 {
+                let exit_col = unsafe { core::ptr::read_volatile(0x7090 as *const i32) };
+                writer.set_cursor(exit_row as usize, exit_col as usize);
+            }
         }
 
         if name == "vita" {

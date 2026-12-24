@@ -497,6 +497,10 @@ fn run_one(
         if exec::last_exit_code() != 0 {
             return false;
         }
+        // `sudo -v` только проверяет пароль, inner = ["-v"] не команда.
+        if inner.len() == 1 && inner[0] == "-v" {
+            return true;
+        }
         let saved = crate::user::current_uid();
         crate::user::set_current_uid(crate::user::ROOT_UID);
         let ok = run_one(inner.as_slice(), writer, mem, vfs, desk_index);

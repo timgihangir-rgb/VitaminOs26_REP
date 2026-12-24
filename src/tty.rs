@@ -480,17 +480,18 @@ pub fn slave_read(id: u16, dst: &mut [u8], blocking: bool) -> Result<usize, i64>
         if !ensure_owner(id) {
             return Err(-1);
         }
-        let r = x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        enum Step { Data(usize), Eof, NoData, Error }
+        let step = x86_64::instructions::interrupts::without_interrupts(|| unsafe {
             let t = &mut TTYS[id as usize];
             if !t.used {
-                return (-1isize, false);
+                return Step::Error;
             }
             if t.hangup {
-                return (0isize, false);
+                return Step::Eof;
             }
             if t.in_len == 0 && t.eof_pending {
                 t.eof_pending = false;
-                return (0isize, false);
+                return Step::Eof;
             }
             let mut n = 0usize;
             while n < dst.len() {
@@ -501,16 +502,24 @@ pub fn slave_read(id: u16, dst: &mut [u8], blocking: bool) -> Result<usize, i64>
                     break;
                 }
             }
-            let wait = n == 0 && blocking;
-            (n as isize, wait)
+            if n > 0 { Step::Data(n) } else { Step::NoData }
         });
-        if r.0 >= 0 {
-            return Ok(r.0 as usize);
+        match step {
+            Step::Data(n) => return Ok(n),
+            Step::Eof => return Ok(0),
+            Step::NoData => {
+                if !blocking {
+                    return Ok(0);
+                }
+                sleep_one_tick();
+            }
+            Step::Error => {
+                if !blocking {
+                    return Ok(0);
+                }
+                sleep_one_tick();
+            }
         }
-        if !blocking {
-            return Ok(0);
-        }
-        sleep_one_tick();
     }
 }
 
