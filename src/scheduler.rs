@@ -1453,9 +1453,9 @@ extern "C" fn schedule(is_timer: usize) -> usize {
     let guard = crate::sync::kernel_lock();
     core::mem::forget(guard);
     let cpu = crate::smp::current_cpu();
-    // Глобальные тики ведёт только CPU0; остальные CPU тикают своими LAPIC
-    // таймерами для вытеснения, не ускоряя системные часы.
-    if cpu == 0 {
+    // Глобальные тики ведёт только LAPIC-таймер CPU0; syscall-выход из
+    // schedule() (block/sleep/exit) и таймеры остальных CPU часы не двигают.
+    if cpu == 0 && is_timer != 0 {
         TICKS.fetch_add(1, Ordering::SeqCst);
     }
     let ticks = TICKS.load(Ordering::SeqCst);

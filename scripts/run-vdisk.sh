@@ -135,7 +135,7 @@ read_le32() {
 }
 
 # На диске есть установленная система? Проверяем ровно то, что пишет
-# установщик: MBR с подписью 0x55AA, раздел типа 0x83 и сигнатуру VITAFS1
+# установщик: MBR с подписью 0x55AA, раздел типа 0x83 и сигнатуру VITAFS2
 # в начале раздела. Пустой (нулевой) образ не проходит первую же проверку.
 disk_has_os() {
     local sig ptype start magic
@@ -149,7 +149,7 @@ disk_has_os() {
     [ "$start" -gt 0 ] || return 1
 
     magic="$(dd if="$DISK" bs=1 skip=$((start * 512)) count=8 status=none | od -An -tx1 | tr -d ' \n')"
-    [ "$magic" = "5649544146533100" ] || return 1
+    [ "$magic" = "5649544146533200" ] || return 1
 }
 
 QEMU_NET=(-netdev user,id=n0 -device rtl8139,netdev=n0)

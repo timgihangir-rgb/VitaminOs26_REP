@@ -179,7 +179,7 @@ pub fn init() {
 
     let (next_seq, applied_seq) = match (da, db) {
         (Some((na, aa, _)), Some((nb, ab, _))) => {
-            if na >= nb {
+            if (na, aa) >= (nb, ab) {
                 (na, aa)
             } else {
                 (nb, ab)
@@ -215,31 +215,33 @@ pub fn reset() {
 /// следующее монтирование повторит восстановление (блоки идемпотентны).
 pub fn recover() -> bool {
     init();
-    let (next_seq, applied_seq) = match with_wal(|w| (w.next_seq, w.applied_seq)) {
-        Some(v) => v,
-        None => return false,
-    };
 
-    // Список слотов берём из валидного зеркала (то же правило выбора).
+    // Список слотов берём из того же зеркала, что выбрано в init()
+    // (старший next_seq, при равенстве — больше applied_seq).
     let mut js = [0u8; BLOCK_SIZE];
-    let descs = {
-        let da = blockdev::read_block(JSUPER_A, &mut js)
-            .ok()
-            .and_then(|_| decode_jsuper(&js));
-        match da {
-            Some((_, _, d)) => d,
-            None => {
-                let db = blockdev::read_block(JSUPER_B, &mut js)
-                    .ok()
-                    .and_then(|_| decode_jsuper(&js));
-                match db {
-                    Some((_, _, d)) => d,
-                    None => {
-                        reset();
-                        return true;
-                    }
-                }
-            }
+    let da = if blockdev::read_block(JSUPER_A, &mut js).is_ok() {
+        decode_jsuper(&js)
+    } else {
+        None
+    };
+    let db = if blockdev::read_block(JSUPER_B, &mut js).is_ok() {
+        decode_jsuper(&js)
+    } else {
+        None
+    };
+    let chosen = match (da, db) {
+        (Some(a), Some(b)) => {
+            if (a.0, a.1) >= (b.0, b.1) { Some(a) } else { Some(b) }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let (next_seq, applied_seq, descs) = match chosen {
+        Some(v) => v,
+        None => {
+            reset();
+            return true;
         }
     };
 

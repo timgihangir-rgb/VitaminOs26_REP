@@ -467,7 +467,7 @@ pub fn add_with_home_vfs(vfs: &mut crate::vfs::Vfs, name: &str, password: &str) 
         let desktop = alloc::format!("{}/Desktop", home);
         let _ = vfs.mkdir(&desktop);
         let _ = vfs.chown(&desktop, uid);
-        let shortcuts: [(&str, &str, &str); 8] = [
+        let shortcuts: [(&str, &str, &str); 7] = [
             ("Terminal.shortcut", "Terminal", "/bin/term"),
             ("Files.shortcut", "Files", "/bin/files"),
             ("Browser.shortcut", "Browser", "/bin/browser"),
@@ -475,7 +475,6 @@ pub fn add_with_home_vfs(vfs: &mut crate::vfs::Vfs, name: &str, password: &str) 
             ("Doom.shortcut", "DOOM", "/bin/doom"),
             ("Settings.shortcut", "Settings", "/bin/settings"),
             ("Viewer.shortcut", "Viewer", "/bin/viewer"),
-            ("OpenTester.shortcut", "OpenTester", "/bin/opentester"),
         ];
         for (fname, title, target) in shortcuts {
             let path = alloc::format!("{}/{}", desktop, fname);

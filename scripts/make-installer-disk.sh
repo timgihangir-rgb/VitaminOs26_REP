@@ -148,7 +148,7 @@ disk_bytes=$((disk_sectors * SECTOR))
 if [ -f tools/dumpfs.py ]; then
     tree="$(python3 tools/dumpfs.py "$FS_IMAGE" 2>&1)" \
         || die "не читается образ VITAFS: $FS_IMAGE"
-    echo "$tree" | grep -q "VITAFS1" \
+    echo "$tree" | grep -q "VITAFS2" \
         || die "$FS_IMAGE - не VITAFS (нет сигнатуры)"
     echo "$tree" | grep -q "/etc/installer" \
         || die "в $FS_IMAGE нет /etc/installer: это обычный образ, а не установочный (берите target/installer.img)"

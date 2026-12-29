@@ -14,6 +14,13 @@ VERSION = 2
 
 JOURNAL_START = 1
 JOURNAL_BLOCKS = 64
+WAL_MAGIC = b"VITAWL1\x00"
+WAL_JSUPER_A = 1
+WAL_JSUPER_B = 2
+WAL_SLOT_START = 3
+WAL_SLOTS = 62
+WAL_DESC_OFF = 24
+WAL_DESC_END = WAL_DESC_OFF + WAL_SLOTS * 8
 GDT_START = 65
 GDT_BLOCKS = 8
 GROUP0_START = GDT_START + GDT_BLOCKS  # 73
@@ -87,6 +94,41 @@ def dir_type_of(itype):
         TYPE_BLKDEV: DIRENT_TYPE_BLK,
         TYPE_SYMLINK: DIRENT_TYPE_SYM,
     }.get(itype, DIRENT_TYPE_REG)
+
+
+def _wal_checksum(raw):
+    total = 0
+    for off in range(0, WAL_DESC_END, 4):
+        if off == 20:
+            continue
+        total = (total + struct.unpack_from("<I", raw, off)[0]) & 0xFFFFFFFF
+    return total
+
+
+def decode_jsuper(raw):
+    if bytes(raw[:8]) != WAL_MAGIC:
+        return None
+    if struct.unpack_from("<I", raw, 16)[0] != WAL_SLOTS:
+        return None
+    if struct.unpack_from("<I", raw, 20)[0] != _wal_checksum(raw):
+        return None
+    next_seq, applied_seq = struct.unpack_from("<II", raw, 8)
+    descs = [struct.unpack_from("<II", raw, WAL_DESC_OFF + i * 8)
+             for i in range(WAL_SLOTS)]
+    return next_seq, applied_seq, descs
+
+
+def encode_jsuper(next_seq, applied_seq, descs):
+    out = bytearray(BLOCK)
+    out[0:8] = WAL_MAGIC
+    struct.pack_into("<IIII", out, 8, next_seq & 0xFFFFFFFF,
+                     applied_seq & 0xFFFFFFFF, WAL_SLOTS, 0)
+    for i, bno, seq in descs:
+        if i < WAL_SLOTS:
+            struct.pack_into("<II", out, WAL_DESC_OFF + i * 8,
+                             bno & 0xFFFFFFFF, seq & 0xFFFFFFFF)
+    struct.pack_into("<I", out, 20, _wal_checksum(out))
+    return out
 
 
 def groups_for_blocks(total_blocks):
@@ -295,6 +337,7 @@ class Image:
     def __init__(self, raw, base=0):
         self.raw = bytearray(raw)
         self.base = base
+        self._wal_recover()
         sb = decode_superblock(self.read_block(0))
         if sb is None:
             raise SystemExit("invalid VITAFS2 superblock")
@@ -377,13 +420,38 @@ class Image:
         obj.finalize()
         return obj
 
+    def _wal_recover(self):
+        chosen = None
+        for block_no in (WAL_JSUPER_A, WAL_JSUPER_B):
+            js = decode_jsuper(self.read_block(block_no))
+            if js is None:
+                continue
+            if chosen is None or js[0] > chosen[0] or (
+                    js[0] == chosen[0] and js[1] > chosen[1]):
+                chosen = js
+        if chosen is None:
+            return
+        next_seq, applied_seq, descs = chosen
+        replay = []
+        for slot, (bno, seq) in enumerate(descs):
+            if bno != 0 and applied_seq < seq < next_seq:
+                replay.append((seq, slot, bno))
+        replay.sort()
+        for _, slot, bno in replay:
+            self.write_block(bno, self.read_block(WAL_SLOT_START + slot))
+        closed = encode_jsuper(next_seq, (next_seq - 1) & 0xFFFFFFFF, [])
+        self.write_block(WAL_JSUPER_A, closed)
+        self.write_block(WAL_JSUPER_B, closed)
+
     def save(self, path=None):
         if path is None:
             path = getattr(self, "path", None)
         if path is None:
             raise SystemExit("no output path")
-        with open(path, "wb") as f:
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "wb") as f:
             f.write(self.raw)
+        os.replace(tmp, path)
 
     def read_block(self, bno):
         off = self.base + bno * BLOCK
@@ -948,6 +1016,10 @@ class Image:
             node = self.read_inode(existing)
             if node is None or node["itype"] != TYPE_FILE:
                 raise SystemExit("target exists and is not a regular file")
+            wanted_uid = node["uid"] if uid is None else uid
+            if node["uid"] == wanted_uid and node["size"] == len(content) and \
+                    self.read_file(existing) == content:
+                return existing
             ino = existing
             if uid is not None:
                 node["uid"] = uid

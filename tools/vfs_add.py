@@ -29,11 +29,14 @@ def main():
         raise SystemExit(f"host file not found: {host_path}")
     with open(host_path, "rb") as f:
         content = f.read()
+    with open(image_path, "rb") as f:
+        before = f.read()
     img = Image.open(image_path)
     ino = img.add_or_replace_file(guest_path, content, uid)
     img.fix_tree()
     img.finalize()
-    img.save(image_path)
+    if bytes(img.raw) != before:
+        img.save(image_path)
     node = img.read_inode(ino)
     print(f"{guest_path}: ino={ino} size={len(content)} uid={node['uid']} "
           f"blocks={node['blocks']}")

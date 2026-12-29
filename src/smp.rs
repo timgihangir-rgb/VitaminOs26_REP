@@ -185,7 +185,9 @@ fn calibrate_lapic_timer() -> u32 {
     lapic_w(REG_TIMER_INIT, 0xFFFF_FFFF);
     let mut prev = pit_count();
     let mut wraps = 0u32;
-    while wraps < 10 {
+    // PIT mode 3 (square wave) перезагружает счётчик дважды за период:
+    // 1193/2 отсчётов на полупериод, 40 перезагрузок = 20 мс.
+    while wraps < 40 {
         let c = pit_count();
         if c > prev {
             wraps += 1;
@@ -194,7 +196,7 @@ fn calibrate_lapic_timer() -> u32 {
     }
     let cur = lapic_r(REG_TIMER_CURR);
     let elapsed = 0xFFFF_FFFFu32.wrapping_sub(cur);
-    let per_ms = (elapsed / 10).max(1000);
+    let per_ms = (elapsed / 20).max(1000);
     per_ms
 }
 

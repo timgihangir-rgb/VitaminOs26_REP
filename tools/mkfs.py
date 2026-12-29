@@ -275,7 +275,6 @@ DESKTOP_SHORTCUTS = [
     ("Doom.shortcut", "DOOM", "/bin/doom", ""),
     ("Settings.shortcut", "Settings", "/bin/settings", ""),
     ("Viewer.shortcut", "Viewer", "/bin/viewer", ""),
-    ("OpenTester.shortcut", "OpenTester", "/bin/opentester", ""),
 ]
 
 
