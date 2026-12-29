@@ -14,6 +14,8 @@
 #define VITA_TERMCONF_H
 
 #include "vitauser.h"
+#include "personalconf.h"
+#include "conf_defaults.h"
 
 #define TERM_CONF_MAX 4096
 
@@ -148,6 +150,15 @@ static void term_conf_load(void) {
 
     if (!term_conf_path(path, sizeof path))
         return;
+    /* Личный конфиг создаёт сам терминал: при первом запуске пишем
+     * встроенные значения по умолчанию в ~/term.conf. */
+    {
+        static int seeded;
+        if (!seeded) {
+            seeded = 1;
+            personal_conf_ensure(path, VITA_DEFAULT_TERM_CONF);
+        }
+    }
     n = abi_vfs_read(path, buf, sizeof(buf) - 1);
     if (n <= 0)
         return;

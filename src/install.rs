@@ -221,7 +221,10 @@ pub fn install_to(
         // Пишем прямо в иноды целевой ФС, пока смонтирована цель: VFS
         // сейчас смотрит на live-образ, а смены смонтированной ФС тут нет.
         crate::vitafs::idrop_all();
-        setup_account(vfs, account_name, account_password);
+        if let Some(acc) = setup_account(vfs, account_name, account_password) {
+            // Ярлыки рабочего стола - только для реально установленных программ.
+            seed_desktop(vfs, &acc.home, acc.uid);
+        }
         if !crate::vitafs::sync_all() {
             crate::vitafs::idrop_all();
             crate::vitafs::sync_all();
@@ -238,12 +241,72 @@ pub fn install_to(
 // Установщик как отдельная программа: общий код копирования остаётся
 // в ядре за привилегированным системным вызовом SYS_INSTALL.
 
+/// Стандартные ярлыки рабочего стола: (имя файла, подпись, имя программы).
+/// Ярлык создаётся только если соответствующая программа реально попала
+/// на цель (не снята галочкой в меню установщика).
+const DESK_SEEDS: [(&str, &str, &str); 7] = [
+    ("Terminal.shortcut", "Terminal", "term"),
+    ("Files.shortcut", "Files", "files"),
+    ("Browser.shortcut", "Browser", "browser"),
+    ("VITAWM.shortcut", "VITAWM", "vitawm"),
+    ("Doom.shortcut", "DOOM", "doom"),
+    ("Settings.shortcut", "Settings", "settings"),
+    ("Viewer.shortcut", "Viewer", "viewer"),
+];
+
+/// Расставляет ярлыки на рабочий стол новой учётки на смонтированной цели.
+/// Вызывается из `install_to` после создания аккаунта: список /bin уже
+/// отражает итоговый набор программ (снятые галочкой удалены выше).
+fn seed_desktop(vfs: &mut crate::vfs::Vfs, home: &str, uid: u16) {
+    let installed: alloc::vec::Vec<alloc::string::String> = match vfs.ls("/bin") {
+        Some(entries) => entries
+            .into_iter()
+            .filter(|(_, kind, _)| *kind == crate::vfs::EntryType::File)
+            .map(|(name, _, _)| name)
+            .collect(),
+        None => alloc::vec::Vec::new(),
+    };
+    if installed.is_empty() {
+        return;
+    }
+    let desktop = alloc::format!("{}/Desktop", home);
+    let _ = vfs.mkdir(&desktop);
+    let _ = vfs.chown(&desktop, uid);
+    for (fname, title, exe) in DESK_SEEDS {
+        if !installed.iter().any(|n| n == exe) {
+            continue;
+        }
+        let path = alloc::format!("{}/{}", desktop, fname);
+        if vfs.cat(&path).is_some() {
+            continue;
+        }
+        let text = alloc::format!(
+            "title = {}\ntarget = /bin/{}\nargs = \n",
+            title, exe
+        );
+        if vfs.write_file(&path, text.as_bytes()).is_ok() {
+            let _ = vfs.chown(&path, uid);
+        }
+    }
+}
+
 /// Создаёт учётную запись и домашний каталог на смонтированной целевой ФС.
 /// Вызывается из `install_to`, пока цель смонтирована и текущий uid - root.
-fn setup_account(vfs: &mut crate::vfs::Vfs, name: &str, password: &str) {
+/// Возвращает созданную учётку (None - ошибка уже отмечена в serial).
+fn setup_account(
+    vfs: &mut crate::vfs::Vfs,
+    name: &str,
+    password: &str,
+) -> Option<crate::user::Account> {
     match crate::user::add_with_home_vfs(vfs, name, password) {
-        Ok(acc) => ser(&alloc::format!("account: created {} uid={}", acc.name, acc.uid)),
-        Err(e) => ser(&alloc::format!("account: ERR {}", e)),
+        Ok(acc) => {
+            ser(&alloc::format!("account: created {} uid={}", acc.name, acc.uid));
+            Some(acc)
+        }
+        Err(e) => {
+            ser(&alloc::format!("account: ERR {}", e));
+            None
+        }
     }
 }
 

@@ -430,61 +430,9 @@ pub fn add_with_home_vfs(vfs: &mut crate::vfs::Vfs, name: &str, password: &str) 
         if vfs.chown(&home, uid).is_err() {
             return Err("cannot chown home directory");
         }
-        // Каждой новой учётке даём личный gfx.conf по образцу /etc/gfx.conf,
-        // чтобы настройки рабочего стола можно было менять отдельно.
-        if let Some(conf) = vfs.cat("/etc/gfx.conf") {
-            let cfg_path = alloc::format!("{}/gfx.conf", home);
-            if vfs.cat(&cfg_path).is_none() && vfs.write_file(&cfg_path, &conf).is_ok() {
-                let _ = vfs.chown(&cfg_path, uid);
-            }
-        }
-        if let Some(conf) = vfs.cat("/etc/audio.conf") {
-            let cfg_path = alloc::format!("{}/audio.conf", home);
-            if vfs.cat(&cfg_path).is_none() && vfs.write_file(&cfg_path, &conf).is_ok() {
-                let _ = vfs.chown(&cfg_path, uid);
-            }
-        }
-        // Личный конфиг терминала: только в домашнем каталоге, без /etc.
-        let term_path = alloc::format!("{}/term.conf", home);
-        if vfs.cat(&term_path).is_none() {
-            let mut written = false;
-            if let Some(conf) = vfs.cat("/root/term.conf") {
-                if vfs.write_file(&term_path, &conf).is_ok() {
-                    written = true;
-                }
-            }
-            if !written {
-                let conf = b"# ~/term.conf - personal terminal settings for /bin/term.\nwindow.width = 760\nwindow.height = 540\nscrollback.lines = 4096\nscrollback.wheel_lines = 3\n";
-                if vfs.write_file(&term_path, conf).is_ok() {
-                    written = true;
-                }
-            }
-            if written {
-                let _ = vfs.chown(&term_path, uid);
-            }
-        }
-        // Рабочий стол нового пользователя: ~/Desktop со стандартными ярлыками.
-        let desktop = alloc::format!("{}/Desktop", home);
-        let _ = vfs.mkdir(&desktop);
-        let _ = vfs.chown(&desktop, uid);
-        let shortcuts: [(&str, &str, &str); 7] = [
-            ("Terminal.shortcut", "Terminal", "/bin/term"),
-            ("Files.shortcut", "Files", "/bin/files"),
-            ("Browser.shortcut", "Browser", "/bin/browser"),
-            ("VITAWM.shortcut", "VITAWM", "/bin/vitawm"),
-            ("Doom.shortcut", "DOOM", "/bin/doom"),
-            ("Settings.shortcut", "Settings", "/bin/settings"),
-            ("Viewer.shortcut", "Viewer", "/bin/viewer"),
-        ];
-        for (fname, title, target) in shortcuts {
-            let path = alloc::format!("{}/{}", desktop, fname);
-            if vfs.cat(&path).is_none() {
-                let text = alloc::format!("title = {}\ntarget = {}\nargs = \n", title, target);
-                if vfs.write_file(&path, text.as_bytes()).is_ok() {
-                    let _ = vfs.chown(&path, uid);
-                }
-            }
-        }
+        // Личные конфиги (gfx/audio/term.conf) каждая программа создаёт сама
+        // при первом запуске, а ярлыки рабочего стола расставляет установщик
+        // (src/install.rs) - только для программ, реально установленных на цель.
         Ok(account)
     })
 }

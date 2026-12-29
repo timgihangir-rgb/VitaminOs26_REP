@@ -9,6 +9,8 @@
 #define VITA_AUDIO_H
 
 #include "vitauser.h"
+#include "personalconf.h"
+#include "conf_defaults.h"
 
 #define AUDIO_CONF_MAX 2048
 
@@ -221,8 +223,16 @@ static int audio_conf_load(struct audio_conf *c) {
     char path[160];
     int n = -1;
     audio_conf_defaults(c);
-    if (audio_conf_path(path, sizeof(path)))
+    if (audio_conf_path(path, sizeof(path))) {
+        /* Личный конфиг создаёт сам звук: при первом запуске пишем
+         * значения по умолчанию в ~/audio.conf. */
+        static int seeded;
+        if (!seeded) {
+            seeded = 1;
+            personal_conf_ensure(path, VITA_DEFAULT_AUDIO_CONF);
+        }
         n = audio_conf_read_file(path, buf, sizeof(buf));
+    }
     if (n <= 0)
         n = audio_conf_read_file("/etc/audio.conf", buf, sizeof(buf));
     if (n > 0)

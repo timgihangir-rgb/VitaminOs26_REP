@@ -14,6 +14,8 @@
 
 #include "gfx.h"
 #include "vitauser.h"
+#include "personalconf.h"
+#include "conf_defaults.h"
 
 #define GFX_CONF_MAX 32768
 
@@ -506,6 +508,13 @@ static void gfx_conf_load(void) {
     int n;
 
     if (gc_user_conf_path(path, sizeof path)) {
+        /* Личный конфиг создаёт сама оболочка: при первом запуске пишем
+         * значения по умолчанию в /home/<user>/gfx.conf. */
+        static int seeded;
+        if (!seeded) {
+            seeded = 1;
+            personal_conf_ensure(path, VITA_DEFAULT_GFX_CONF);
+        }
         n = abi_vfs_read(path, buf, sizeof(buf) - 1);
         if (n < 0)
             n = abi_vfs_read("/etc/gfx.conf", buf, sizeof(buf) - 1);
