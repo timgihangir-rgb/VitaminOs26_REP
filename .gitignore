@@ -1,0 +1,22 @@
+/target/
+**/target/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.idea/
+.vscode/
+
+# ELF-артефакты сборки программ
+*.elf
+
+# Локальные тесты, заметки и служебные логи (не публикуются)
+/test_*.py
+*.[tT][xX][tT]
+/tools/*test*
+/PureDOOM/test_framebuffer.raw
+/PureDOOM/examples/Tests/
+/PureDOOM/.github/workflows/tests.yml
