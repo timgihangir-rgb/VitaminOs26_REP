@@ -64,7 +64,8 @@ extern "x86-interrupt" fn keyboard_irq_handler(_frame: x86_64::structures::idt::
     // порт сами: общий дренаж смотрит бит 5 статуса и разводит байты по
     // правильным потокам. Иначе байт мыши уходит в handle_scancode и пакет
     // навсегда ломается.
-    crate::sync::locked(|| crate::mouse::drain());
+    let _g = crate::sync::InputLock::lock();
+    crate::mouse::drain();
     unsafe {
         let mut eoi = Port::new(0x20);
         eoi.write(0x20u8);
@@ -157,7 +158,8 @@ fn is_letter_key(sc: u8) -> bool {
 /// Запись сканкода в общий поток из драйвера USB-клавиатуры (см. usb.rs).
 /// Прерывания глушим: состояние модификаторов общее с обработчиком IRQ1.
 pub fn push_scancode_usb(sc: u8) {
-    crate::sync::locked(|| handle_scancode(sc));
+    let _g = crate::sync::InputLock::lock();
+    handle_scancode(sc);
 }
 
 /// Забирает «съеденную» горячую клавишу: true — была нажата (и теперь
@@ -174,10 +176,11 @@ pub fn desk_target() -> usize {
 
 /// Хук на горячие клавиши, которые не попадают в строку ввода. Ставится
 /// рабочими столами (см. `desk::boot`); аргумент — индекс стола.
-static mut HOTKEY_HOOK: Option<fn(usize)> = None;
+static HOTKEY_HOOK: crate::sync::Cell<Option<fn(usize)>, crate::sync::InputLock> =
+    crate::sync::Cell::new(None);
 
 pub fn set_hotkey_hook(f: fn(usize)) {
-    unsafe { HOTKEY_HOOK = Some(f) }
+    crate::sync::locked_with_kind::<crate::sync::InputLock, _>(|g| *HOTKEY_HOOK.get(g) = Some(f));
 }
 
 /// Разбирает накопившиеся горячие клавиши. Возвращает true, если был
@@ -190,7 +193,8 @@ pub fn set_hotkey_hook(f: fn(usize)) {
 pub fn poll_hotkeys() -> bool {
     if take_hotkey(HOTKEY_DESK) {
         let target = desk_target();
-        if let Some(f) = unsafe { HOTKEY_HOOK } {
+        let hook = crate::sync::locked_with_kind::<crate::sync::InputLock, _>(|g| *HOTKEY_HOOK.get(g));
+        if let Some(f) = hook {
             f(target);
         }
     }
@@ -226,41 +230,70 @@ pub fn keyboard_irq_handler_addr() -> u64 {
 // Single-producer (прерывание) / single-consumer (поток шелла), прерывания в
 // обработчике выключены, поэтому безопасно без блокировок.
 const BUF_SIZE: usize = 256;
-static mut BUF: [u8; BUF_SIZE] = [0; BUF_SIZE];
-static mut BUF_HEAD: usize = 0;
-static mut BUF_TAIL: usize = 0;
 
-/// Вызывается из IRQ1-обработчика. Не может быть прерван (IF=0 в обработчике).
-pub fn push_scancode(scancode: u8) {
-    unsafe {
-        let next = (BUF_TAIL + 1) % BUF_SIZE;
-        if next == BUF_HEAD {
+struct ScanQueue {
+    buf: [u8; BUF_SIZE],
+    head: usize,
+    tail: usize,
+}
+
+impl ScanQueue {
+    const EMPTY: ScanQueue = ScanQueue {
+        buf: [0; BUF_SIZE],
+        head: 0,
+        tail: 0,
+    };
+
+    fn push(&mut self, scancode: u8) {
+        let next = (self.tail + 1) % BUF_SIZE;
+        if next == self.head {
             return; // буфер полон: теряем сканкод
         }
-        BUF[BUF_TAIL] = scancode;
-        BUF_TAIL = next;
+        self.buf[self.tail] = scancode;
+        self.tail = next;
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        if self.head == self.tail {
+            return None;
+        }
+        let sc = self.buf[self.head];
+        self.head = (self.head + 1) % BUF_SIZE;
+        Some(sc)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head == self.tail
+    }
+
+    fn flush(&mut self) {
+        self.head = self.tail;
     }
 }
 
+static SCAN_QUEUE: crate::sync::Cell<ScanQueue, crate::sync::InputLock> =
+    crate::sync::Cell::new(ScanQueue::EMPTY);
+
+/// Вызывается из IRQ1-обработчика. Доступ сериализуется INPUT_LOCK.
+pub fn push_scancode(scancode: u8) {
+    crate::sync::locked_with_kind::<crate::sync::InputLock, _>(|g| SCAN_QUEUE.get(g).push(scancode));
+}
+
 fn pop_scancode() -> Option<u8> {
-    unsafe {
-        if BUF_HEAD == BUF_TAIL {
-            return None;
-        }
-        let sc = BUF[BUF_HEAD];
-        BUF_HEAD = (BUF_HEAD + 1) % BUF_SIZE;
-        Some(sc)
-    }
+    crate::sync::locked_with_kind::<crate::sync::InputLock, _>(|g| SCAN_QUEUE.get(g).pop())
 }
 
 /// Есть ли сканкод в буфере (для ABI-сисколов программ). Не аллоцирует.
 pub fn kb_hit() -> bool {
-    crate::sync::locked(|| unsafe { BUF_HEAD != BUF_TAIL })
+    crate::sync::locked_with_kind::<crate::sync::InputLock, _>(|g| !SCAN_QUEUE.get(g).is_empty())
 }
 
 /// Вынимает сканкод из буфера (для ABI-сисколов программ). 0 — буфер пуст.
 pub fn kb_read() -> u8 {
-    crate::sync::locked(|| pop_scancode().unwrap_or(0))
+    crate::sync::locked_with_kind::<crate::sync::InputLock, _>(|g| {
+        let _ = g;
+        pop_scancode().unwrap_or(0)
+    })
 }
 
 /// Клавиша для простых меню (установщик): стрелки/Esc/Tab/Space/Enter и
@@ -288,7 +321,7 @@ pub enum Key {
 pub fn read_key() -> Key {
     let mut e0 = false;
     loop {
-        let sc = match crate::sync::locked(pop_scancode) {
+        let sc = match crate::sync::locked_with_kind::<crate::sync::InputLock, _>(|_| pop_scancode()) {
             Some(s) => s,
             None => {
                 crate::halt::hlt();
@@ -333,20 +366,18 @@ pub fn read_key() -> Key {
 /// Очищает буфер сканкодов (перед запуском foreground-программы, чтобы она
 /// не получила остатки от команд шелла).
 pub fn flush() {
-    crate::sync::locked(|| unsafe {
-        BUF_HEAD = BUF_TAIL;
-    });
+    crate::sync::locked_with_kind::<crate::sync::InputLock, _>(|g| SCAN_QUEUE.get(g).flush());
 }
 
 // Эхо ввода в read_line (управляется ioctl ECHO_GET/ECHO_SET).
-static mut ECHO: bool = true;
+static ECHO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 pub fn echo_get() -> bool {
-    crate::sync::locked(|| unsafe { ECHO })
+    ECHO.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn echo_set(on: bool) {
-    crate::sync::locked(|| unsafe { ECHO = on });
+    ECHO.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// ЙЦУКЕН: индекс = сканкод буквенной клавиши, значение = кириллица
@@ -459,7 +490,7 @@ pub fn drain_chars(max: usize) -> alloc::vec::Vec<u8> {
     let mut shift = false;
     let mut e0 = false;
     while out.len() < max {
-        let sc = crate::sync::locked(pop_scancode);
+        let sc = crate::sync::locked_with_kind::<crate::sync::InputLock, _>(|_| pop_scancode());
         match sc {
             None => break,
             Some(0xE0) => {
@@ -745,40 +776,48 @@ fn byte_index(s: &str, n: usize) -> usize {
     s.char_indices().nth(n).map_or(s.len(), |(i, _)| i)
 }
 
-/// История строки ввода, живущая вместе с задачей-шеллом. Раньше она лежала
-/// на стеке ядерной задачи; теперь шелл — ring3-программа и зовёт
-/// SYS_READLINE, поэтому храним её по pid (максимум MAX_TASKS указателей).
-static mut TASK_HISTORY: [usize; crate::scheduler::MAX_TASKS] =
-    [0; crate::scheduler::MAX_TASKS];
+/// История строки ввода, живущая вместе с задачей-шеллом. Шелл — ring3-программа
+/// и зовёт SYS_READLINE, поэтому храним историю по pid в типизированной таблице:
+/// у каждой задачи свой лок, и блокирующий ввод не держит глобальный лок ядра.
+static TASK_HISTORY: [spinning_top::Spinlock<Option<alloc::boxed::Box<History>>>;
+    crate::scheduler::MAX_TASKS] = [
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+    spinning_top::Spinlock::new(None), spinning_top::Spinlock::new(None),
+];
 
 pub fn with_task_history<R>(pid: usize, f: impl FnOnce(&mut History) -> R) -> R {
     if pid >= crate::scheduler::MAX_TASKS {
         let mut tmp = History::new();
         return f(&mut tmp);
     }
-    unsafe {
-        if TASK_HISTORY[pid] == 0 {
-            let h = alloc::boxed::Box::new(History::with_limit(
-                crate::config::keyboard_history_size(),
-            ));
-            TASK_HISTORY[pid] = alloc::boxed::Box::into_raw(h) as usize;
-        }
-        let h = &mut *(TASK_HISTORY[pid] as *mut History);
-        f(h)
-    }
+    let mut guard = TASK_HISTORY[pid].lock();
+    let hist = guard.get_or_insert_with(|| {
+        alloc::boxed::Box::new(History::with_limit(
+            crate::config::keyboard_history_size(),
+        ))
+    });
+    f(hist)
 }
 
 pub fn drop_task_history(pid: usize) {
     if pid >= crate::scheduler::MAX_TASKS {
         return;
     }
-    unsafe {
-        let p = TASK_HISTORY[pid];
-        if p != 0 {
-            TASK_HISTORY[pid] = 0;
-            drop(alloc::boxed::Box::from_raw(p as *mut History));
-        }
-    }
+    *TASK_HISTORY[pid].lock() = None;
 }
 
 pub fn read_line(writer: &mut Writer, history: &mut History) -> String {
@@ -943,62 +982,74 @@ pub fn read_line(writer: &mut Writer, history: &mut History) -> String {
 /// контроллер в командном режиме (статус 0x28) - тогда он молча глотает
 /// все нажатия; 0xAE сбрасывает это состояние.
 pub fn controller_init() {
-    // Каноническая инициализация 8042. Без неё контроллер может остаться в
-    // состоянии, где данные принимаются, но IRQ1 не выставляется
-    // (сброшен бит 0 конфига - "keyboard interrupt enable").
-    unsafe {
-        use x86_64::instructions::port::Port;
-        let mut cmd: Port<u8> = Port::new(0x64);
-        let mut data: Port<u8> = Port::new(0x60);
-        let mut status: Port<u8> = Port::new(0x64);
-
-        // 1) Вычитать зависшие байты вывода.
-        let mut guard = 128u32;
-        while guard > 0 {
-            if status.read() & 1 == 0 {
-                break;
+    // Каноническая инициализация 8042. Между командами и данными ждём
+    // опустошения входного буфера (IBF, бит 1): на реальном 8042 запись
+    // подряд 0x64/0x60 теряет байт, на QEMU это незаметно.
+    fn status_read() -> u8 {
+        unsafe { x86_64::instructions::port::Port::<u8>::new(0x64).read() }
+    }
+    fn wait_in() {
+        for _ in 0..100_000 {
+            if status_read() & 0x02 == 0 {
+                return;
             }
-            let _ = data.read();
-            guard -= 1;
-        }
-
-        // 2) Самотест контроллера (0xAA): сбрасывает внутреннее состояние.
-        cmd.write(0xAAu8);
-        let mut wait = 200000u32;
-        while wait > 0 && status.read() & 1 == 0 {
             core::hint::spin_loop();
-            wait -= 1;
         }
-        if status.read() & 1 != 0 {
-            let _ = data.read(); // ответ 0x55 нам не важен
-        }
-
-        // 3) Читаем конфиг (0x20), разрешаем IRQ1 (бит0) и трансляцию (бит6),
-        //    включаем тактовую линию клавиатуры (снимаем бит4).
-        cmd.write(0x20u8);
-        let mut wait = 200000u32;
-        while wait > 0 && status.read() & 1 == 0 {
-            core::hint::spin_loop();
-            wait -= 1;
-        }
-        let mut cfg = if status.read() & 1 != 0 { data.read() } else { 0x45 };
-        cfg |= 0b0000_0001; // IRQ1 enable
-        cfg |= 0b0100_0000; // translate scancodes
-        cfg &= !0b0001_0000; // kbd clock enable
-        cfg &= !0b0010_0000; // mouse clock enable (не мешает)
-        cmd.write(0x60u8);
-        data.write(cfg);
-
-        // 4) Включаем интерфейсы и сканирование на устройстве.
-        cmd.write(0xAEu8); // enable keyboard interface
-        data.write(0xF4u8); // enable scanning (устройство ответит 0xFA - вычтем)
-        let mut guard = 64u32;
-        while guard > 0 {
-            if status.read() & 1 == 0 {
-                break;
+    }
+    fn wait_out() -> bool {
+        for _ in 0..200_000 {
+            if status_read() & 0x01 != 0 {
+                return true;
             }
-            let _ = data.read();
-            guard -= 1;
+            core::hint::spin_loop();
         }
+        false
+    }
+    fn write_cmd(v: u8) {
+        wait_in();
+        unsafe { x86_64::instructions::port::Port::<u8>::new(0x64).write(v) };
+    }
+    fn write_data(v: u8) {
+        wait_in();
+        unsafe { x86_64::instructions::port::Port::<u8>::new(0x60).write(v) };
+    }
+    fn read_data() -> u8 {
+        unsafe { x86_64::instructions::port::Port::<u8>::new(0x60).read() }
+    }
+
+    // 1) Вычитать зависшие байты вывода.
+    let mut guard = 128u32;
+    while guard > 0 && status_read() & 1 != 0 {
+        let _ = read_data();
+        guard -= 1;
+    }
+
+    // 2) Самотест контроллера (0xAA): сбрасывает внутреннее состояние.
+    write_cmd(0xAA);
+    if wait_out() {
+        let _ = read_data(); // ответ 0x55 нам не важен
+    }
+
+    // 3) Читаем конфиг (0x20), разрешаем IRQ1 (бит0) и трансляцию (бит6),
+    //    включаем тактовую линию клавиатуры (снимаем бит4).
+    write_cmd(0x20);
+    let mut cfg = if wait_out() { read_data() } else { 0x45 };
+    cfg |= 0b0000_0001; // IRQ1 enable
+    cfg |= 0b0100_0000; // translate scancodes
+    cfg &= !0b0001_0000; // kbd clock enable
+    cfg &= !0b0010_0000; // mouse clock enable (не мешает)
+    write_cmd(0x60);
+    write_data(cfg);
+
+    // 4) Включаем интерфейсы и сканирование на устройстве.
+    write_cmd(0xAE); // enable keyboard interface
+    write_data(0xF4); // enable scanning (ответ 0xFA вычитаем ниже)
+    if wait_out() {
+        let _ = read_data();
+    }
+    let mut guard = 64u32;
+    while guard > 0 && status_read() & 1 != 0 {
+        let _ = read_data();
+        guard -= 1;
     }
 }

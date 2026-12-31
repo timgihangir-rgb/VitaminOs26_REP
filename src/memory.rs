@@ -1,3 +1,4 @@
+use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::{
     structures::paging::{
         FrameAllocator, FrameDeallocator, Mapper, OffsetPageTable, Page, PageTable,
@@ -28,12 +29,10 @@ pub struct MemRegion {
     pub kind: u8,
 }
 
-pub unsafe fn init(physical_memory_offset: VirtAddr) -> OffsetPageTable<'static> {
-    let level_4_table = active_level_4_table(physical_memory_offset);
-    OffsetPageTable::new(level_4_table, physical_memory_offset)
-}
-
-unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut PageTable {
+unsafe fn active_level_4_table<'a>(
+    physical_memory_offset: VirtAddr,
+    _g: &'a crate::sync::SyncGuard<'_>,
+) -> &'a mut PageTable {
     use x86_64::registers::control::Cr3;
     let (level_4_table_frame, _) = Cr3::read();
     let phys = level_4_table_frame.start_address();
@@ -57,9 +56,18 @@ const LOW_MEMORY_END: u64 = 0x40_0000;
 /// поздно дошёл бы до такого кадра, поэтому проход ограничен.
 const PHYS_WINDOW_END: u64 = 0x4000_0000;
 
-static mut REGIONS: &'static [MemRegion] = &[];
-static mut FREE_FRAMES: [u64; FREE_LIST_CAP] = [0; FREE_LIST_CAP];
-static mut FREE_COUNT: usize = 0;
+static REGIONS: crate::sync::Cell<&'static [MemRegion], crate::sync::FramesLock> =
+    crate::sync::Cell::new(&[]);
+
+struct FreeList {
+    frames: [u64; FREE_LIST_CAP],
+    count: usize,
+}
+
+static FREE_LIST: crate::sync::Cell<FreeList, crate::sync::FramesLock> = crate::sync::Cell::new(FreeList {
+    frames: [0; FREE_LIST_CAP],
+    count: 0,
+});
 
 // Physical ranges owned by the boot trampoline and the kernel image. GRUB's
 // multiboot memory map reports these as "available", so the allocator must
@@ -80,13 +88,30 @@ fn kernel_reserved_ranges() -> [(u64, u64); 2] {
     [(b_start, b_end), (k_start, k_start + k_len)]
 }
 
+/// Диапазон загруженного GRUB модуля live.img: его занимает VITAFS
+/// live-образа, поэтому фрейм-аллокатор не должен выдавать эти страницы.
+static MODULE_START: AtomicU64 = AtomicU64::new(0);
+static MODULE_END: AtomicU64 = AtomicU64::new(0);
+
+pub fn live_module() -> Option<(u64, u64)> {
+    let start = MODULE_START.load(Ordering::Acquire);
+    let end = MODULE_END.load(Ordering::Acquire);
+    if end > start {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
 fn frame_is_reserved(addr: u64, reserved: &[(u64, u64); 2]) -> bool {
     for (s, e) in reserved {
         if addr >= *s && addr < *e {
             return true;
         }
     }
-    false
+    let ms = MODULE_START.load(Ordering::Acquire);
+    let me = MODULE_END.load(Ordering::Acquire);
+    me > ms && addr + 4096 > ms && addr < me
 }
 
 // Global physical frame allocator used by the heap, the paging code and any
@@ -98,52 +123,61 @@ fn frame_is_reserved(addr: u64, reserved: &[(u64, u64); 2]) -> bool {
 // O(1) amortized. The old `usable_frames().nth(next)` rebuilt the region
 // iterator and re-walked it from frame 0 on every call, which made spawning a
 // task quadratic in the number of frames handed out.
-pub struct FrameAlloc {
+struct FrameAllocState {
     region_idx: usize,
     frame_offset: u64,
+}
+
+pub struct FrameAlloc {
+    state: crate::sync::Cell<FrameAllocState, crate::sync::FramesLock>,
 }
 
 impl FrameAlloc {
     pub const fn new() -> Self {
         FrameAlloc {
-            region_idx: 0,
-            frame_offset: 0,
+            state: crate::sync::Cell::new(FrameAllocState {
+                region_idx: 0,
+                frame_offset: 0,
+            }),
         }
     }
 
-    pub unsafe fn init(&mut self, regions: &'static [MemRegion]) {
-        REGIONS = regions;
-        self.region_idx = 0;
-        self.frame_offset = 0;
-        FREE_COUNT = 0;
+    pub fn init(&self, regions: &'static [MemRegion]) {
+        crate::sync::locked_with_kind::<crate::sync::FramesLock, _>(|g| {
+            let st = self.state.get(g);
+            st.region_idx = 0;
+            st.frame_offset = 0;
+            *REGIONS.get(g) = regions;
+            FREE_LIST.get(g).count = 0;
+        });
     }
 
     pub fn free_count(&self) -> usize {
-        unsafe { FREE_COUNT }
+        crate::sync::locked_with_kind::<crate::sync::FramesLock, _>(|g| FREE_LIST.get(g).count)
     }
 
     /// Следующий свободный кадр из линейного прохода по регионам, начиная с
     /// позиции курсора. O(1) амортизированно: курсор двигается только вперёд.
-    unsafe fn sweep_next(&mut self) -> Option<PhysFrame> {
+    unsafe fn sweep_next(&self, st: &mut FrameAllocState, regions: &[MemRegion]) -> Option<PhysFrame> {
         let reserved = kernel_reserved_ranges();
-        while self.region_idx < REGIONS.len() {
-            let r = &REGIONS[self.region_idx];
+        while st.region_idx < regions.len() {
+            let r = &regions[st.region_idx];
             if r.kind != 1 {
-                self.region_idx += 1;
-                self.frame_offset = 0;
+                st.region_idx += 1;
+                st.frame_offset = 0;
                 continue;
             }
-            let first_addr = r.start + self.frame_offset * 4096;
+            let first_addr = r.start + st.frame_offset * 4096;
             if first_addr + 4096 > r.start + r.length {
-                self.region_idx += 1;
-                self.frame_offset = 0;
+                st.region_idx += 1;
+                st.frame_offset = 0;
                 continue;
             }
             let addr = first_addr;
-            self.frame_offset += 1;
+            st.frame_offset += 1;
             if addr >= PHYS_WINDOW_END {
                 // Дальше идти незачем: всё выше не отображено в окно.
-                self.region_idx = REGIONS.len();
+                st.region_idx = regions.len();
                 return None;
             }
             if addr >= LOW_MEMORY_END && !frame_is_reserved(addr, &reserved) {
@@ -152,17 +186,16 @@ impl FrameAlloc {
         }
         None
     }
-}
 
-unsafe impl FrameAllocator<Size4KiB> for FrameAlloc {
-    fn allocate_frame(&mut self) -> Option<PhysFrame> {
-        // Атомарность против тика: курсор sweep и free-list - static mut,
+    pub fn allocate_frame(&self) -> Option<PhysFrame> {
+        // Атомарность против тика: курсор sweep и free-list - общее состояние,
         // без защиты две задачи (например, супервизор и exec) получают
         // ОДИН И ТОТ ЖЕ фрейм, и zero() страниц затирает чужие данные.
-        crate::sync::locked(|| unsafe {
-            while FREE_COUNT > 0 {
-                FREE_COUNT -= 1;
-                let addr = FREE_FRAMES[FREE_COUNT];
+        crate::sync::locked_with_kind::<crate::sync::FramesLock, _>(|g| unsafe {
+            let fl = FREE_LIST.get(g);
+            while fl.count > 0 {
+                fl.count -= 1;
+                let addr = fl.frames[fl.count];
                 // Валидация записи free-list: мусор здесь = чья-то порча.
                 // Границы - ровно те же, что и у sweep_next: странично-
                 // выровненный кадр выше 4 МиБ и ниже PHYS_WINDOW_END.
@@ -178,27 +211,28 @@ unsafe impl FrameAllocator<Size4KiB> for FrameAlloc {
                 crate::vga::serial_write_atomic("[frames] BAD entry addr=");
                 crate::vga::serial_u64(addr as u64);
                 crate::vga::serial_write_atomic(" idx=");
-                crate::vga::serial_u64(FREE_COUNT as u64);
+                crate::vga::serial_u64(fl.count as u64);
                 crate::vga::serial_write_atomic("\n");
             }
-            let f = self.sweep_next();
+            let regions = *REGIONS.get(g);
+            let st = self.state.get(g);
+            let f = self.sweep_next(st, regions);
             if f.is_some() {
                 ALLOCATED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
             }
             f
         })
     }
-}
 
-impl FrameDeallocator<Size4KiB> for FrameAlloc {
-    unsafe fn deallocate_frame(&mut self, frame: PhysFrame) {
-        crate::sync::locked(|| unsafe {
+    pub unsafe fn deallocate_frame(&self, frame: PhysFrame) {
+        crate::sync::locked_with_kind::<crate::sync::FramesLock, _>(|g| {
+            let fl = FREE_LIST.get(g);
             let addr = frame.start_address().as_u64();
             // Детектор двойного освобождения: фрейм, уже висящий в списке,
             // будет выдан второму владельцу, и тот затрёт память первого
             // (нулями таблиц/страниц). Не пушим дубликат - кричим в serial.
-            for i in 0..FREE_COUNT {
-                if FREE_FRAMES[i] == addr {
+            for i in 0..fl.count {
+                if fl.frames[i] == addr {
                     crate::vga::serial_write_atomic("[frames] DOUBLE FREE addr=");
                     crate::vga::serial_u64(addr);
                     crate::vga::serial_write_atomic("\n");
@@ -216,9 +250,9 @@ impl FrameDeallocator<Size4KiB> for FrameAlloc {
                 ALLOCATED_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
                 return;
             }
-            if FREE_COUNT < FREE_LIST_CAP {
-                FREE_FRAMES[FREE_COUNT] = addr;
-                FREE_COUNT += 1;
+            if fl.count < FREE_LIST_CAP {
+                fl.frames[fl.count] = addr;
+                fl.count += 1;
             } else {
                 crate::vga::serial_write_atomic("[frames] free-list FULL, leak\n");
             }
@@ -226,9 +260,27 @@ impl FrameDeallocator<Size4KiB> for FrameAlloc {
             ALLOCATED_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
         })
     }
+
+    pub fn adapter(&self) -> FrameAllocAdapter<'_> {
+        FrameAllocAdapter(self)
+    }
 }
 
-pub static mut FRAME_ALLOC: FrameAlloc = FrameAlloc::new();
+pub struct FrameAllocAdapter<'a>(&'a FrameAlloc);
+
+unsafe impl FrameAllocator<Size4KiB> for FrameAllocAdapter<'_> {
+    fn allocate_frame(&mut self) -> Option<PhysFrame> {
+        self.0.allocate_frame()
+    }
+}
+
+impl FrameDeallocator<Size4KiB> for FrameAllocAdapter<'_> {
+    unsafe fn deallocate_frame(&mut self, frame: PhysFrame) {
+        self.0.deallocate_frame(frame);
+    }
+}
+
+pub static FRAME_ALLOC: FrameAlloc = FrameAlloc::new();
 
 /// Счётчик выданных и не освобождённых фреймов (рамка для `meminfo`:
 /// «занято/свободно»). Не точный аудит, а оценка: кадры ещё не отданные
@@ -237,9 +289,7 @@ pub static ALLOCATED_FRAMES: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
 pub fn init_allocator(regions: &'static [MemRegion]) {
-    unsafe {
-        FRAME_ALLOC.init(regions);
-    }
+    FRAME_ALLOC.init(regions);
 }
 
 #[derive(Debug)]
@@ -247,32 +297,32 @@ pub enum HeapInitError {
     Map,
 }
 
-pub fn init_heap(
-    mapper: &mut impl Mapper<Size4KiB>,
-    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-) -> Result<(), HeapInitError> {
-    let page_range = {
-        let heap_start = VirtAddr::new(HEAP_START as u64);
-        let heap_end = heap_start + HEAP_SIZE as u64 - 1u64;
-        let heap_start_page = Page::containing_address(heap_start);
-        let heap_end_page = Page::containing_address(heap_end);
-        Page::range_inclusive(heap_start_page, heap_end_page)
-    };
+pub fn init_heap(physical_memory_offset: VirtAddr) -> Result<(), HeapInitError> {
+    crate::sync::locked_with(|g| unsafe {
+        let level_4_table = active_level_4_table(physical_memory_offset, g);
+        let mut mapper = OffsetPageTable::new(level_4_table, physical_memory_offset);
+        let frame_allocator = &mut FRAME_ALLOC.adapter();
+        let page_range = {
+            let heap_start = VirtAddr::new(HEAP_START as u64);
+            let heap_end = heap_start + HEAP_SIZE as u64 - 1u64;
+            let heap_start_page = Page::containing_address(heap_start);
+            let heap_end_page = Page::containing_address(heap_end);
+            Page::range_inclusive(heap_start_page, heap_end_page)
+        };
 
-    for page in page_range {
-        let frame = frame_allocator
-            .allocate_frame()
-            .ok_or(HeapInitError::Map)?;
-        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
-        unsafe {
+        for page in page_range {
+            let frame = frame_allocator
+                .allocate_frame()
+                .ok_or(HeapInitError::Map)?;
+            let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
             mapper
                 .map_to(page, frame, flags, frame_allocator)
                 .map_err(|_| HeapInitError::Map)?
                 .flush();
         }
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 const MAX_REGIONS: usize = 64;
@@ -280,15 +330,17 @@ const MAX_REGIONS: usize = 64;
 #[repr(C, align(8))]
 struct RegionBuf([u8; MAX_REGIONS * 24]);
 
-static mut REGION_STORAGE: RegionBuf = RegionBuf([0u8; MAX_REGIONS * 24]);
-static mut REGION_COUNT: usize = 0;
+static REGION_STORAGE: crate::sync::Once<RegionBuf> = crate::sync::Once::new();
 
 unsafe fn parse_multiboot2_into_buf(mb_info_ptr: u64) -> &'static [MemRegion] {
     let ptr = mb_info_ptr as *const u8;
     let total_size = core::ptr::read_unaligned(ptr as *const u32) as usize;
 
-    let buf = &mut REGION_STORAGE.0;
-    let regions = core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut MemRegion, MAX_REGIONS);
+    let mut storage = RegionBuf([0u8; MAX_REGIONS * 24]);
+    let regions = core::slice::from_raw_parts_mut(
+        storage.0.as_mut_ptr() as *mut MemRegion,
+        MAX_REGIONS,
+    );
 
     let mut count = 0usize;
     let mut offset = 8usize;
@@ -299,6 +351,15 @@ unsafe fn parse_multiboot2_into_buf(mb_info_ptr: u64) -> &'static [MemRegion] {
 
         if tag_type == 0 {
             break;
+        }
+
+        if tag_type == 3 && tag_size >= 16 {
+            let mod_start = core::ptr::read_unaligned(ptr.add(offset + 8) as *const u32) as u64;
+            let mod_end = core::ptr::read_unaligned(ptr.add(offset + 12) as *const u32) as u64;
+            if mod_end > mod_start {
+                MODULE_START.store(mod_start, Ordering::Release);
+                MODULE_END.store(mod_end, Ordering::Release);
+            }
         }
 
         if tag_type == 6 {
@@ -332,7 +393,8 @@ unsafe fn parse_multiboot2_into_buf(mb_info_ptr: u64) -> &'static [MemRegion] {
         offset = (offset + 7) & !7;
     }
 
-    REGION_COUNT = count;
+    let _ = REGION_STORAGE.init(storage);
+    let buf = &REGION_STORAGE.get_ref().unwrap().0;
     core::slice::from_raw_parts(buf.as_ptr() as *const MemRegion, count)
 }
 

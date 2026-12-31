@@ -350,13 +350,15 @@ static void desktop_activate(int idx) {
     if (it->kind == DESK_ITEM_DIR) {
         (void)open_app_ex_args(DESK_APP_FILES_INDEX, path, 0, 0, 1);
     } else if (it->kind == DESK_ITEM_TEXT || it->kind == DESK_ITEM_IMAGE ||
-               it->kind == DESK_ITEM_BINARY) {
+               it->kind == DESK_ITEM_AUDIO || it->kind == DESK_ITEM_BINARY) {
         if (wm_open_file(path))
             return;
         if (it->kind == DESK_ITEM_TEXT) {
             (void)open_app_ex_args(DESK_APP_EDITOR_INDEX, path, 0, 0, 1);
         } else if (it->kind == DESK_ITEM_IMAGE) {
             (void)open_app_ex_args(DESK_APP_VIEWER_INDEX, path, 0, 0, 1);
+        } else if (it->kind == DESK_ITEM_AUDIO) {
+            (void)open_app_ex_args(DESK_APP_PLAYER_INDEX, path, 0, 0, 1);
         } else {
             show_toast("Binary file cannot be launched directly. Create a shortcut with Shortcuts.");
         }

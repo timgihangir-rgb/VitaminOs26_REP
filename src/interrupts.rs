@@ -43,8 +43,10 @@ const GDT_ENTRIES: usize = GDT_BASE_ENTRIES + 2 * MAX_CPUS;
 #[repr(C, align(16))]
 struct GdtStorage([u64; GDT_ENTRIES]);
 
-static mut KERNEL_GDT: GdtStorage = GdtStorage([0; GDT_ENTRIES]);
-static mut KERNEL_IDT: Option<&'static InterruptDescriptorTable> = None;
+static KERNEL_GDT: crate::sync::Cell<GdtStorage> =
+    crate::sync::Cell::new(GdtStorage([0; GDT_ENTRIES]));
+static KERNEL_IDT: crate::sync::Cell<Option<&'static InterruptDescriptorTable>> =
+    crate::sync::Cell::new(None);
 static IDT_LOADED: AtomicUsize = AtomicUsize::new(0);
 
 /// Инкодирует 16-байтовый дескриптор TSS (Intel SDM Vol.3 §7.2.3):
@@ -65,7 +67,9 @@ unsafe fn write_tss_descriptor(base: u64, limit: u32) -> (u64, u64) {
 
 fn load_gdt_for_cpu(cpu: usize) {
     unsafe {
-        let base = core::ptr::addr_of!(KERNEL_GDT) as *const GdtStorage as u64;
+        let base = crate::sync::locked_with(|g| {
+            KERNEL_GDT.get(g) as *const GdtStorage as u64
+        });
         let ptr = DescriptorTablePointer {
             limit: (GDT_ENTRIES * 8 - 1) as u16,
             base: VirtAddr::new(base),
@@ -89,7 +93,7 @@ fn load_gdt_for_cpu(cpu: usize) {
 
 fn load_idt() {
     unsafe {
-        let idt = (*core::ptr::addr_of!(KERNEL_IDT)).as_ref().unwrap();
+        let idt = crate::sync::locked_with(|g| *KERNEL_IDT.get(g)).unwrap();
         idt.load();
     }
 }
@@ -115,18 +119,20 @@ fn init_gdt() {
         let _ = pre.add_entry(Descriptor::user_code_segment());
         let _ = pre.add_entry(Descriptor::user_data_segment());
         let flat = pre.as_raw_slice();
-        let raw = &mut KERNEL_GDT.0;
-        raw[0..flat.len()].copy_from_slice(flat);
-        let limit =
-            (core::mem::size_of::<TaskStateSegment>() + IO_BITMAP_BYTES - 1) as u32;
-        for cpu in 0..MAX_CPUS {
-            let pc = crate::smp::percpu_ptr(cpu);
-            let base = &(*pc).tss_block.tss as *const _ as u64;
-            let (lo, hi) = write_tss_descriptor(base, limit);
-            let idx = flat.len() + 2 * cpu;
-            raw[idx] = lo;
-            raw[idx + 1] = hi;
-        }
+        crate::sync::locked_with(|g| {
+            let raw = &mut KERNEL_GDT.get(g).0;
+            raw[0..flat.len()].copy_from_slice(flat);
+            let limit =
+                (core::mem::size_of::<TaskStateSegment>() + IO_BITMAP_BYTES - 1) as u32;
+            for cpu in 0..MAX_CPUS {
+                let pc = crate::smp::percpu_ptr(cpu);
+                let base = &(*pc).tss_block.tss as *const _ as u64;
+                let (lo, hi) = write_tss_descriptor(base, limit);
+                let idx = flat.len() + 2 * cpu;
+                raw[idx] = lo;
+                raw[idx + 1] = hi;
+            }
+        });
         load_gdt_for_cpu(0);
 
         // I/O bitmap по умолчанию запрещает всё. Текущая линейка
@@ -262,7 +268,7 @@ fn init_idt() {
     // в общий exception_handler и остановил CPU.
     idt[0xFF].set_handler_fn(spurious_handler);
     idt.double_fault.set_handler_fn(double_fault_handler);
-    unsafe { KERNEL_IDT = Some(&*idt) };
+    crate::sync::locked_with(|g| *KERNEL_IDT.get(g) = Some(&*idt));
     IDT_LOADED.store(1, Ordering::Release);
     idt.load();
 }

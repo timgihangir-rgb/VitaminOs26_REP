@@ -36,6 +36,12 @@ static int cursock = -1;
 #define STATUS_H     20
 #define SCROLLBAR_W  12
 
+#define BR_MENU_W      212
+#define BR_MENU_ITEM_H 20
+#define BR_MENU_SEP_H  8
+#define BR_MENU_PAD    4
+#define PATH_CAP       384
+
 #define TRANSPARENT  0xFFFFFFFFu
 
 #define PAGE_CAP     (2 * 1024 * 1024)
@@ -110,6 +116,17 @@ static int focused_field = -1;
 
 static char status_msg[160];
 static char hover_url[160];
+static char clip_buf[URL_CAP];
+
+/* Контекстное меню и диалог сохранения. */
+static int menu_open, menu_x, menu_y, menu_sel;
+static int ctx_link = -1, ctx_image = -1;
+static int prompt_action;
+static char prompt_title[48];
+static char prompt_url[URL_CAP];
+static char prompt_buf[PATH_CAP];
+static int prompt_len, prompt_cursor, prompt_sel_all;
+static char prompt_err[96];
 /* История. */
 static char hist[MAX_HIST][URL_CAP];
 static int hist_count, hist_pos;
@@ -261,6 +278,7 @@ struct ImageSlot {
     int ok;
     struct vimage img;
     int fail_w, fail_h;
+    char url[URL_CAP];
 };
 static struct ImageSlot images[MAX_IMAGES];
 static int image_count;
@@ -3566,6 +3584,7 @@ static int load_image_url(const char *src, int *iw, int *ih) {
                    &status, NULL, 0, err, sizeof(err))) return -1;
     s = &images[image_count];
     for (unsigned k = 0; k < sizeof(*s); k++) ((unsigned char *)s)[k] = 0;
+    scopy(s->url, sizeof(s->url), abs);
     s->used = 1;
     if (image_load_memory(img_buf, len, &s->img, err, sizeof(err))) {
         s->ok = 1;
@@ -4367,6 +4386,9 @@ static void draw_field(int fid, int x, int y) {
     }
 }
 
+static void draw_menu_overlay(void);
+static void draw_save_dialog(void);
+
 static void render_window(void) {
     int content_y0 = TOOLBAR_H;
     int content_y1 = TOOLBAR_H + content_view_h;
@@ -4471,6 +4493,8 @@ static void render_window(void) {
         draw_str_clip(6, ch - STATUS_H + 2, msg, l, 0x000000, 0xC0C0C0, 1, 0, 0, 0, cw - 12);
     }
     set_clip(0, 0, cw, ch);
+    if (menu_open) draw_menu_overlay();
+    if (prompt_action) draw_save_dialog();
     win->dirty++;
     win->dmg_x = 0; win->dmg_y = 0; win->dmg_w = 0; win->dmg_h = 0;
 }
@@ -4669,6 +4693,455 @@ static void navigate_abs(const char *url_in, const char *frag_in, int push_hist,
         page_cp1251 = 0;
     }
     finish_page(url, ctype, frag, push_hist);
+}
+
+/* ─── Контекстное меню и диалог сохранения ─────────────────────────────── */
+enum {
+    BR_M_BACK = 1, BR_M_FWD, BR_M_RELOAD, BR_M_HOME,
+    BR_M_OPEN_LINK, BR_M_COPY_LINK, BR_M_SAVE_LINK,
+    BR_M_SAVE_IMAGE, BR_M_COPY_IMAGE,
+    BR_M_COPY_ADDR, BR_M_SAVE_PAGE, BR_M_CLOSE
+};
+
+struct br_menu_item {
+    const char *label;
+    int action;
+};
+
+static const struct br_menu_item br_menu_items[] = {
+    { "Back", BR_M_BACK },
+    { "Forward", BR_M_FWD },
+    { "Reload", BR_M_RELOAD },
+    { "Home", BR_M_HOME },
+    { "-", 0 },
+    { "Open Link", BR_M_OPEN_LINK },
+    { "Copy Link Address", BR_M_COPY_LINK },
+    { "Save Link As...", BR_M_SAVE_LINK },
+    { "Save Image As...", BR_M_SAVE_IMAGE },
+    { "Copy Image Address", BR_M_COPY_IMAGE },
+    { "-", 0 },
+    { "Copy Page Address", BR_M_COPY_ADDR },
+    { "Save Page As...", BR_M_SAVE_PAGE },
+    { "-", 0 },
+    { "Close Window", BR_M_CLOSE },
+};
+#define BR_MENU_COUNT ((int)(sizeof(br_menu_items) / sizeof(br_menu_items[0])))
+
+static void reload_current(void);
+static void scroll_clamp(void);
+static void menu_activate(int idx);
+
+/* Находит картинку под точкой клика в координатах клиентской области. */
+static int image_at(int mx, int my) {
+    int py = my - TOOLBAR_H + scroll_y;
+    for (int i = op_count - 1; i >= 0; i--) {
+        const struct Op *o = &ops[i];
+        if (o->type == OP_IMAGE && o->image_id >= 0 && o->image_id < image_count &&
+            mx >= o->x && mx < o->x + o->w && py >= o->y && py < o->y + o->h)
+            return o->image_id;
+    }
+    return -1;
+}
+
+static int menu_item_enabled(int idx) {
+    int act;
+    if (idx < 0 || idx >= BR_MENU_COUNT) return 0;
+    act = br_menu_items[idx].action;
+    if (act == 0) return 0;
+    if (act == BR_M_BACK) return hist_pos > 0;
+    if (act == BR_M_FWD) return hist_pos + 1 < hist_count;
+    if (act == BR_M_OPEN_LINK || act == BR_M_COPY_LINK || act == BR_M_SAVE_LINK)
+        return ctx_link >= 0 && ctx_link < link_count && links[ctx_link].url[0];
+    if (act == BR_M_SAVE_IMAGE || act == BR_M_COPY_IMAGE)
+        return ctx_image >= 0 && ctx_image < image_count &&
+               images[ctx_image].ok && images[ctx_image].url[0];
+    if (act == BR_M_SAVE_PAGE) return html_len > 0;
+    return 1;
+}
+
+static int menu_height(void) {
+    int h = BR_MENU_PAD * 2;
+    for (int i = 0; i < BR_MENU_COUNT; i++)
+        h += br_menu_items[i].action ? BR_MENU_ITEM_H : BR_MENU_SEP_H;
+    return h;
+}
+
+static int menu_hit(int x, int y) {
+    int iy = menu_y + BR_MENU_PAD;
+    if (x < menu_x || x >= menu_x + BR_MENU_W) return -1;
+    for (int i = 0; i < BR_MENU_COUNT; i++) {
+        int ih = br_menu_items[i].action ? BR_MENU_ITEM_H : BR_MENU_SEP_H;
+        if (y >= iy && y < iy + ih)
+            return br_menu_items[i].action ? i : -1;
+        iy += ih;
+    }
+    return -1;
+}
+
+static void menu_close(void) {
+    if (!menu_open) return;
+    menu_open = 0;
+    menu_sel = -1;
+    need_render = 1;
+}
+
+static void menu_open_at(int x, int y) {
+    int mh = menu_height();
+    int maxx = cw - BR_MENU_W - 4;
+    int maxy = ch - mh - 4;
+    if (maxx < 4) maxx = 4;
+    if (maxy < 4) maxy = 4;
+    if (x < 4) x = 4;
+    if (x > maxx) x = maxx;
+    if (y < 4) y = 4;
+    if (y > maxy) y = maxy;
+    menu_x = x; menu_y = y; menu_sel = -1; menu_open = 1;
+    need_render = 1;
+}
+
+static void draw_menu_overlay(void) {
+    int mh = menu_height();
+    int x = menu_x, y = menu_y;
+    int iy = y + BR_MENU_PAD;
+    set_clip(0, 0, cw, ch);
+    bfill(x + 3, y + 3, BR_MENU_W, mh, 0x808080);
+    bfill(x, y, BR_MENU_W, mh, 0xC0C0C0);
+    bbevel_out(x, y, BR_MENU_W, mh);
+    for (int i = 0; i < BR_MENU_COUNT; i++) {
+        int act = br_menu_items[i].action;
+        if (act == 0) {
+            int sy = iy + BR_MENU_SEP_H / 2;
+            bfill(x + 8, sy, BR_MENU_W - 16, 1, 0x808080);
+            bfill(x + 8, sy + 1, BR_MENU_W - 16, 1, 0xFFFFFF);
+            iy += BR_MENU_SEP_H;
+            continue;
+        }
+        if (i == menu_sel && menu_item_enabled(i)) {
+            bfill(x + 2, iy, BR_MENU_W - 4, BR_MENU_ITEM_H, 0x000080);
+            draw_str_clip(x + 10, iy + 2, br_menu_items[i].label,
+                          slen(br_menu_items[i].label), 0xFFFFFF, 0x000080,
+                          1, 0, 0, 0, BR_MENU_W - 20);
+        } else {
+            draw_str_clip(x + 10, iy + 2, br_menu_items[i].label,
+                          slen(br_menu_items[i].label),
+                          menu_item_enabled(i) ? 0x000000 : 0x808080,
+                          0xC0C0C0, 1, 0, 0, 0, BR_MENU_W - 20);
+        }
+        iy += BR_MENU_ITEM_H;
+    }
+}
+
+static void menu_move(int delta) {
+    int n = BR_MENU_COUNT;
+    int i = menu_sel;
+    int guard = 0;
+    if (menu_sel < 0) i = delta > 0 ? -1 : n;
+    while (guard++ <= n) {
+        i += delta;
+        if (i < 0) i = n - 1;
+        if (i >= n) i = 0;
+        if (menu_item_enabled(i)) {
+            if (menu_sel != i) { menu_sel = i; need_render = 1; }
+            return;
+        }
+    }
+}
+
+/* Домашний каталог текущего пользователя для пути по умолчанию. */
+static void home_prefix(char *out, int cap) {
+    char user[64];
+    out[0] = 0;
+    if (abi_getuid() != 0 && abi_whoami(user, sizeof(user)) > 0 && user[0]) {
+        scopy(out, cap, "/home/");
+        sappend(out, cap, user);
+    } else {
+        scopy(out, cap, "/root");
+    }
+}
+
+/* Имя файла по умолчанию из URL (без query/fragment), с запасным именем. */
+static void default_save_path(char *out, int cap, const char *url,
+                              const char *fallback) {
+    char home[128], name[64];
+    int i = 0, n = 0, last_slash = -1;
+    home_prefix(home, sizeof(home));
+    while (url[i] && url[i] != '?' && url[i] != '#') i++;
+    for (int k = 0; k < i; k++)
+        if (url[k] == '/') last_slash = k;
+    for (int k = last_slash + 1; k < i && n < (int)sizeof(name) - 1; k++) {
+        char c = url[k];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')
+            name[n++] = c;
+    }
+    name[n] = 0;
+    if (name[0] == 0 || (name[0] == '.' && name[1] == 0))
+        scopy(name, sizeof(name), fallback);
+    scopy(out, cap, home);
+    sappend(out, cap, "/");
+    sappend(out, cap, name);
+}
+
+static void prompt_begin(int action, const char *title, const char *url,
+                         const char *fallback) {
+    prompt_action = action;
+    scopy(prompt_title, sizeof(prompt_title), title);
+    scopy(prompt_url, sizeof(prompt_url), url);
+    default_save_path(prompt_buf, sizeof(prompt_buf), url, fallback);
+    prompt_len = slen(prompt_buf);
+    prompt_cursor = prompt_len;
+    prompt_sel_all = 0;
+    prompt_err[0] = 0;
+    need_render = 1;
+}
+
+static void draw_save_dialog(void) {
+    int dw = cw - 60, dh = 126;
+    int dx, dy, bx, by, bw, bh, maxc, start, i;
+    if (dw > 460) dw = 460;
+    if (dw < 240) dw = cw - 16;
+    if (dw < 180) dw = cw;
+    dx = (cw - dw) / 2;
+    dy = (ch - dh) / 2;
+    if (dy < TOOLBAR_H + 4) dy = TOOLBAR_H + 4;
+    set_clip(0, 0, cw, ch);
+    bfill(dx + 3, dy + 3, dw, dh, 0x808080);
+    bfill(dx, dy, dw, dh, 0xC0C0C0);
+    bbevel_out(dx, dy, dw, dh);
+    bfill(dx + 2, dy + 2, dw - 4, 20, 0x000080);
+    draw_str_clip(dx + 8, dy + 4, prompt_title, slen(prompt_title),
+                  0xFFFFFF, 0x000080, 1, 1, 0, 0, dw - 16);
+    draw_str_clip(dx + 12, dy + 32, "Save to path:", 13,
+                  0x000000, 0xC0C0C0, 1, 0, 0, 0, dw - 24);
+    bx = dx + 12; by = dy + 52; bw = dw - 24; bh = 22;
+    bfill(bx, by, bw, bh, 0xFFFFFF);
+    bbevel_in(bx, by, bw, bh);
+    maxc = (bw - 10) / 8;
+    if (maxc < 1) maxc = 1;
+    start = prompt_cursor > maxc ? prompt_cursor - maxc : 0;
+    for (i = start; i < prompt_len && i < start + maxc; i++)
+        draw_glyph(bx + 5 + (i - start) * 8, by + 3,
+                   (unsigned char)prompt_buf[i], 0x000000, 0xFFFFFF,
+                   1, 0, 0, 0, 0);
+    if (prompt_cursor >= start && prompt_cursor <= start + maxc)
+        bfill(bx + 5 + (prompt_cursor - start) * 8, by + 3, 2, 16, 0x000000);
+    if (prompt_err[0])
+        draw_str_clip(dx + 12, dy + 80, prompt_err, slen(prompt_err),
+                      0x800000, 0xC0C0C0, 1, 0, 0, 0, dw - 24);
+    draw_str_clip(dx + 12, dy + dh - 18, "Enter = Save   Esc = Cancel", 27,
+                  0x404040, 0xC0C0C0, 1, 0, 0, 0, dw - 24);
+}
+
+static void do_save_prompt(void) {
+    char full[PATH_CAP], ctype[96], loc[URL_CAP], err[96];
+    unsigned char *buf;
+    int cap, len = 0, status = 0;
+    if (prompt_len <= 0) {
+        scopy(prompt_err, sizeof(prompt_err), "Enter a path");
+        need_render = 1;
+        return;
+    }
+    if (prompt_buf[0] == '/') {
+        scopy(full, sizeof(full), prompt_buf);
+    } else {
+        home_prefix(full, sizeof(full));
+        sappend(full, sizeof(full), "/");
+        sappend(full, sizeof(full), prompt_buf);
+    }
+    if (prompt_action == BR_M_SAVE_PAGE) {
+        buf = html_buf;
+        cap = PAGE_CAP;
+        len = html_len;
+    } else {
+        if (!fetch_url(prompt_url, img_buf, IMG_CAP, &len, ctype, sizeof(ctype),
+                       loc, sizeof(loc), &status, NULL, 0, err, sizeof(err))) {
+            scopy(prompt_err, sizeof(prompt_err), err[0] ? err : "download failed");
+            need_render = 1;
+            return;
+        }
+        buf = img_buf;
+        cap = IMG_CAP;
+    }
+    if (len <= 0 || len > cap) {
+        scopy(prompt_err, sizeof(prompt_err), "nothing to save");
+        need_render = 1;
+        return;
+    }
+    if (abi_vfs_write(full, buf, (unsigned int)len) != 0) {
+        scopy(prompt_err, sizeof(prompt_err), "cannot write file");
+        need_render = 1;
+        return;
+    }
+    prompt_action = 0;
+    scopy(status_msg, sizeof(status_msg), "Saved to ");
+    sappend(status_msg, sizeof(status_msg), full);
+    need_render = 1;
+}
+
+static void handle_prompt_key(unsigned int sc) {
+    unsigned int base = sc & 0x7F;
+    if (sc == 0xE0) { e0_state = 1; return; }
+    if (sc & 0x80) {
+        if (base == 0x2A || base == 0x36) shift_down = 0;
+        if (base == 0x1D) ctrl_down = 0;
+        e0_state = 0;
+        return;
+    }
+    if (base == 0x2A || base == 0x36) { shift_down = 1; e0_state = 0; return; }
+    if (base == 0x1D) { ctrl_down = 1; e0_state = 0; return; }
+    if (base == 0x38) { e0_state = 0; return; }
+    if (e0_state) {
+        e0_state = 0;
+        prompt_sel_all = 0;
+        if (base == 0x4B && prompt_cursor > 0) prompt_cursor--;
+        else if (base == 0x4D && prompt_cursor < prompt_len) prompt_cursor++;
+        else if (base == 0x47) prompt_cursor = 0;
+        else if (base == 0x4F) prompt_cursor = prompt_len;
+        else if (base == 0x53 && prompt_cursor < prompt_len) {
+            for (int i = prompt_cursor; i < prompt_len; i++)
+                prompt_buf[i] = prompt_buf[i + 1];
+            prompt_len--;
+            prompt_buf[prompt_len] = 0;
+        }
+        need_render = 1;
+        return;
+    }
+    if (base == 0x01) { prompt_action = 0; need_render = 1; return; }
+    if (base == 0x0E && prompt_cursor > 0) {
+        prompt_sel_all = 0;
+        for (int i = prompt_cursor - 1; i < prompt_len; i++)
+            prompt_buf[i] = prompt_buf[i + 1];
+        prompt_cursor--;
+        prompt_len--;
+        prompt_buf[prompt_len] = 0;
+        prompt_err[0] = 0;
+        need_render = 1;
+        return;
+    }
+    if (base == 0x1C) { do_save_prompt(); return; }
+    if (ctrl_down) {
+        char l = gfx_scancode_letter(base);
+        if (l == 'a') {
+            prompt_len = 0;
+            prompt_cursor = 0;
+            prompt_buf[0] = 0;
+            prompt_sel_all = 1;
+            prompt_err[0] = 0;
+            need_render = 1;
+            return;
+        }
+        if (l == 'v' && clip_buf[0]) {
+            int i = 0;
+            if (prompt_sel_all) {
+                prompt_len = 0;
+                prompt_cursor = 0;
+                prompt_buf[0] = 0;
+                prompt_sel_all = 0;
+            }
+            while (clip_buf[i] && prompt_len < PATH_CAP - 2) {
+                for (int k = prompt_len; k > prompt_cursor; k--)
+                    prompt_buf[k] = prompt_buf[k - 1];
+                prompt_buf[prompt_cursor++] = clip_buf[i++];
+                prompt_len++;
+            }
+            prompt_buf[prompt_len] = 0;
+            prompt_err[0] = 0;
+            need_render = 1;
+            return;
+        }
+    }
+    {
+        unsigned int cp = abi_kbtranslate_shift(base, shift_down);
+        unsigned char b = cp1251_byte(cp);
+        if (cp == 0 || b < 0x20 || b == 0x7F) return;
+        if (prompt_sel_all) {
+            prompt_len = 0;
+            prompt_cursor = 0;
+            prompt_buf[0] = 0;
+            prompt_sel_all = 0;
+        }
+        if (prompt_len >= PATH_CAP - 2) return;
+        for (int i = prompt_len; i > prompt_cursor; i--)
+            prompt_buf[i] = prompt_buf[i - 1];
+        prompt_buf[prompt_cursor++] = (char)b;
+        prompt_len++;
+        prompt_buf[prompt_len] = 0;
+        prompt_err[0] = 0;
+        need_render = 1;
+    }
+}
+
+static void handle_menu_key(unsigned int sc) {
+    unsigned int base = sc & 0x7F;
+    if (sc == 0xE0) { e0_state = 1; return; }
+    if (sc & 0x80) {
+        if (base == 0x2A || base == 0x36) shift_down = 0;
+        if (base == 0x1D) ctrl_down = 0;
+        e0_state = 0;
+        return;
+    }
+    if (base == 0x2A || base == 0x36) { shift_down = 1; e0_state = 0; return; }
+    if (base == 0x1D) { ctrl_down = 1; e0_state = 0; return; }
+    if (base == 0x38) { e0_state = 0; return; }
+    if (e0_state) {
+        e0_state = 0;
+        if (base == 0x48) menu_move(-1);
+        else if (base == 0x50) menu_move(1);
+        return;
+    }
+    if (base == 0x01 || base == 0x03) { menu_close(); return; }
+    if (base == 0x1C) {
+        if (menu_sel >= 0 && menu_item_enabled(menu_sel))
+            menu_activate(menu_sel);
+        return;
+    }
+    menu_close();
+}
+
+static void menu_activate(int idx) {
+    int act;
+    if (idx < 0 || idx >= BR_MENU_COUNT || !menu_item_enabled(idx)) return;
+    act = br_menu_items[idx].action;
+    menu_close();
+    if (act == BR_M_BACK) {
+        if (hist_pos > 0) { hist_pos--; navigate_abs(hist[hist_pos], "", 0, NULL); }
+    } else if (act == BR_M_FWD) {
+        if (hist_pos + 1 < hist_count) { hist_pos++; navigate_abs(hist[hist_pos], "", 0, NULL); }
+    } else if (act == BR_M_RELOAD) {
+        reload_current();
+    } else if (act == BR_M_HOME) {
+        load_builtin(HOME_HTML, "about:home");
+    } else if (act == BR_M_OPEN_LINK) {
+        struct LinkInfo *li = &links[ctx_link];
+        if (li->frag[0] && str_ieq(li->url, current_url)) {
+            int ai = anchor_index(li->frag);
+            if (ai >= 0 && anchor_y[ai] >= 0) {
+                scroll_y = anchor_y[ai] - 8;
+                scroll_clamp();
+            }
+        } else {
+            navigate_abs(li->url, li->frag, 1, NULL);
+        }
+    } else if (act == BR_M_COPY_LINK) {
+        scopy(clip_buf, sizeof(clip_buf), links[ctx_link].url);
+        scopy(status_msg, sizeof(status_msg), "Link address copied");
+    } else if (act == BR_M_COPY_IMAGE) {
+        scopy(clip_buf, sizeof(clip_buf), images[ctx_image].url);
+        scopy(status_msg, sizeof(status_msg), "Image address copied");
+    } else if (act == BR_M_COPY_ADDR) {
+        scopy(clip_buf, sizeof(clip_buf), current_url[0] ? current_url : addr_buf);
+        scopy(status_msg, sizeof(status_msg), "Page address copied");
+    } else if (act == BR_M_SAVE_IMAGE) {
+        prompt_begin(act, "Save Image", images[ctx_image].url, "image.bin");
+    } else if (act == BR_M_SAVE_LINK) {
+        prompt_begin(act, "Save Link", links[ctx_link].url, "download.bin");
+    } else if (act == BR_M_SAVE_PAGE) {
+        prompt_begin(act, "Save Page", current_url[0] ? current_url : addr_buf, "page.html");
+    } else if (act == BR_M_CLOSE) {
+        win->close_req = 1;
+        win->dirty++;
+    }
+    need_render = 1;
 }
 
 static void append_encoded(char *out, int cap, const char *s);
@@ -5111,6 +5584,11 @@ static void handle_special_key(unsigned int key) {
 
 static void handle_scancode_internal(unsigned int sc, int e0) {
     int base = (int)(sc & 0x7F);
+    if (prompt_action || menu_open) {
+        if (prompt_action) handle_prompt_key(sc);
+        else handle_menu_key(sc);
+        return;
+    }
     int release = (sc & 0x80) != 0;
     if (sc == 0xE0) { e0_state = 1; return; }
     if (release) {
@@ -5141,6 +5619,11 @@ static void handle_scancode_internal(unsigned int sc, int e0) {
         if (l == 'l') { focus_address(); return; }
         if (l == 'r') { reload_current(); return; }
         if (l == 'q') { win->close_req = 1; win->dirty++; return; }
+        if (l == 'v' && addr_focused && clip_buf[0]) {
+            for (int i = 0; clip_buf[i]; i++)
+                addr_insert((unsigned char)clip_buf[i]);
+            return;
+        }
     }
     if (base == 0x3F) { reload_current(); return; } /* F5 */
     if (base == 0x44) { win->close_req = 1; win->dirty++; return; } /* F10 */
@@ -5197,12 +5680,22 @@ static void handle_scancode_internal(unsigned int sc, int e0) {
 static void poll_mouse(void) {
     struct gfx_mouse *m = MOUSE;
     int lx, ly, delta;
+    unsigned int b;
     if (m->magic != MOUSE_MAGIC) return;
+    /* Пока открыт диалог сохранения, счётчики мыши только синхронизируем,
+     * чтобы не накапливать события и не трогать страницу/меню. */
+    if (prompt_action) {
+        last_mouse_wheel = (unsigned int)m->wheel;
+        last_mouse_seq = m->seq;
+        prev_mouse_buttons = m->buttons;
+        return;
+    }
     lx = m->x - win->x;
     ly = m->y - (win->y + WIN_TITLE_H);
     delta = (int)m->wheel - (int)last_mouse_wheel;
     last_mouse_wheel = (unsigned int)m->wheel;
-    if (delta != 0 && focused && lx >= 0 && ly >= 0 && lx < cw && ly < ch) {
+    if (delta != 0 && !menu_open && focused &&
+        lx >= 0 && ly >= 0 && lx < cw && ly < ch) {
         scroll_y -= delta * 3 * 16;
         scroll_clamp();
         need_render = 1;
@@ -5210,40 +5703,84 @@ static void poll_mouse(void) {
     if (m->seq == last_mouse_seq) return;
     last_mouse_seq = m->seq;
     need_render = 1;
-    {
-        unsigned int b = m->buttons;
-        if ((b & MOUSE_LEFT) && !(prev_mouse_buttons & MOUSE_LEFT)) {
-            if (focused && lx >= 0 && ly >= 0 && lx < cw && ly < ch)
-                handle_click(lx, ly);
-        }
-        if (!(b & MOUSE_LEFT)) {
-            if (sb_dragging) { sb_dragging = 0; }
-            if (focused && lx >= 0 && ly >= 0 && lx < cw && ly < ch) {
-                int h = (ly >= TOOLBAR_H && ly < ch - STATUS_H && lx < cw - SCROLLBAR_W)
-                        ? hot_at(lx, ly) : -1;
-                if (h >= 0 && hots[h].kind == HOT_LINK) {
-                    scopy(hover_url, sizeof(hover_url), links[hots[h].id].url);
-                } else hover_url[0] = 0;
-            } else hover_url[0] = 0;
-        }
-        if (sb_dragging && (b & MOUSE_LEFT) && focused) {
-            int view = content_view_h;
-            if (page_height > view && cw > 0) {
-                int th = view * view / page_height;
-                int track = view - th;
-                int y = ly - sb_drag_off - TOOLBAR_H;
-                if (th < 18) th = 18;
-                track = view - th;
-                if (track < 1) track = 1;
-                if (y < 0) y = 0;
-                if (y > track) y = track;
-                scroll_y = y * (page_height - view) / track;
-                scroll_clamp();
+    b = m->buttons;
+    if (menu_open) {
+        int right_press = (b & MOUSE_RIGHT) && !(prev_mouse_buttons & MOUSE_RIGHT);
+        int left_press = (b & MOUSE_LEFT) && !(prev_mouse_buttons & MOUSE_LEFT);
+        if (right_press) {
+            if (lx >= 0 && lx < cw && ly >= 0 && ly < ch) {
+                ctx_link = -1;
+                ctx_image = -1;
+                if (ly >= TOOLBAR_H && ly < ch - STATUS_H && lx < cw - SCROLLBAR_W) {
+                    int h = hot_at(lx, ly);
+                    if (h >= 0 && hots[h].kind == HOT_LINK) ctx_link = hots[h].id;
+                    ctx_image = image_at(lx, ly);
+                }
+                menu_open_at(lx, ly);
+            } else menu_close();
+        } else if (left_press) {
+            int h = menu_hit(lx, ly);
+            if (h >= 0 && menu_item_enabled(h))
+                menu_activate(h);
+            else
+                menu_close();
+        } else {
+            int h = menu_hit(lx, ly);
+            if (h >= 0 && menu_item_enabled(h)) {
+                if (menu_sel != h) { menu_sel = h; need_render = 1; }
+            } else if (menu_sel != -1) {
+                menu_sel = -1;
                 need_render = 1;
             }
         }
         prev_mouse_buttons = b;
+        return;
     }
+    if ((b & MOUSE_RIGHT) && !(prev_mouse_buttons & MOUSE_RIGHT)) {
+        if (focused && lx >= 0 && lx < cw && ly >= 0 && ly < ch) {
+            ctx_link = -1;
+            ctx_image = -1;
+            if (ly >= TOOLBAR_H && ly < ch - STATUS_H && lx < cw - SCROLLBAR_W) {
+                int h = hot_at(lx, ly);
+                if (h >= 0 && hots[h].kind == HOT_LINK) ctx_link = hots[h].id;
+                ctx_image = image_at(lx, ly);
+            }
+            menu_open_at(lx, ly);
+        }
+        prev_mouse_buttons = b;
+        return;
+    }
+    if ((b & MOUSE_LEFT) && !(prev_mouse_buttons & MOUSE_LEFT)) {
+        if (focused && lx >= 0 && ly >= 0 && lx < cw && ly < ch)
+            handle_click(lx, ly);
+    }
+    if (!(b & MOUSE_LEFT)) {
+        if (sb_dragging) { sb_dragging = 0; }
+        if (focused && lx >= 0 && ly >= 0 && lx < cw && ly < ch) {
+            int h = (ly >= TOOLBAR_H && ly < ch - STATUS_H && lx < cw - SCROLLBAR_W)
+                    ? hot_at(lx, ly) : -1;
+            if (h >= 0 && hots[h].kind == HOT_LINK) {
+                scopy(hover_url, sizeof(hover_url), links[hots[h].id].url);
+            } else hover_url[0] = 0;
+        } else hover_url[0] = 0;
+    }
+    if (sb_dragging && (b & MOUSE_LEFT) && focused) {
+        int view = content_view_h;
+        if (page_height > view && cw > 0) {
+            int th = view * view / page_height;
+            int track = view - th;
+            int y = ly - sb_drag_off - TOOLBAR_H;
+            if (th < 18) th = 18;
+            track = view - th;
+            if (track < 1) track = 1;
+            if (y < 0) y = 0;
+            if (y > track) y = track;
+            scroll_y = y * (page_height - view) / track;
+            scroll_clamp();
+            need_render = 1;
+        }
+    }
+    prev_mouse_buttons = b;
 }
 
 static void drain_keys(void) {

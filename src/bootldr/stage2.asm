@@ -135,9 +135,24 @@ ser_init:
     mov dx, 0x3FC
     mov al, 0x0B
     out dx, al                           ; DTR | RTS | OUT2
+    ; На ноутбуках без COM-порта LSR читается как 0x00 или 0xFF. Без этой
+    ; проверки ser_putc крутился бы в ожидании THRE и вешал загрузчик.
+    mov dx, 0x3FD
+    in al, dx
+    cmp al, 0xFF
+    je .absent
+    test al, 0x20
+    jnz .present
+.absent:
+    mov byte [SER_OK], 0
+    ret
+.present:
+    mov byte [SER_OK], 1
     ret
 
 ser_putc:
+    cmp byte [SER_OK], 0
+    je .skip
     push ax
     push dx
     mov dx, 0x3FD
@@ -151,6 +166,7 @@ ser_putc:
     pop ax
     mov dx, 0x3F8
     out dx, al
+.skip:
     ret
 
 ; AL = байт, две шестнадцатеричные цифры + пробел.
@@ -1043,6 +1059,7 @@ pm_gdt_ptr:
 ; ---------------------------------------------------------------------------
 ; Сообщения и переменные
 ; ---------------------------------------------------------------------------
+SER_OK:     db 1
 msg_start:  db "VITOS: stage2", 13, 10, 0
 msg_vbe:    db "VBE4F00=", 0
 msg_edid:   db " edid=", 0

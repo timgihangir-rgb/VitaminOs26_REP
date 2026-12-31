@@ -470,6 +470,36 @@ static void wav_close(struct wav_stream *w) {
     w->fd = -1;
 }
 
+/* Перематывает поток на кадр выходного 48-кГц сигнала. */
+static void wav_seek_48k(struct wav_stream *w, unsigned long long out_frame) {
+    unsigned int frame_bytes;
+    unsigned long long step_pos, src_idx;
+    if (!w || w->fd < 0)
+        return;
+    if (out_frame > w->total_out)
+        out_frame = w->total_out;
+    w->inpos = 0;
+    w->inlen = 0;
+    w->have_a = 0;
+    w->have_b = 0;
+    w->phase_q32 = 0;
+    w->out_done = out_frame;
+    if (out_frame >= w->total_out) {
+        w->out_done = w->total_out;
+        return;
+    }
+    frame_bytes = (unsigned int)w->channels * (unsigned int)(w->bits / 8);
+    step_pos = out_frame * w->step_q32;
+    src_idx = step_pos >> 32;
+    if (src_idx >= w->total_frames) {
+        w->out_done = w->total_out;
+        return;
+    }
+    w->data_pos = src_idx * (unsigned long long)frame_bytes;
+    w->phase_q32 = step_pos & 0xFFFFFFFFULL;
+    abi_seek(w->fd, (long)(w->data_off + w->data_pos), SEEK_SET);
+}
+
 /* Заполняет frames стерео-кадров 48 кГц; после конца файла пишет тишину. */
 static void wav_read_48k(struct wav_stream *w, short *out, int frames) {
     int i;

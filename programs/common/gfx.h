@@ -133,10 +133,12 @@ struct gfx_pool {
 #define WIN_KIND_OPENTESTER 8u
 #define WIN_KIND_OPENWITH 9u
 #define WIN_KIND_BROWSER 10u
+#define WIN_KIND_PLAYER  11u
 /* Иконки, которых нет среди окон приложений: значок трея по умолчанию. */
 #define WIN_ICON_AUDIO      12u
 #define WIN_ICON_TRAY       13u
 #define WIN_ICON_BROWSER    14u
+#define WIN_ICON_PLAYER     15u
 
 /* Заголовок окна рисует композитор, клиент занимает остальную часть. */
 #define WIN_TITLE_H 20

@@ -238,6 +238,8 @@ const FS_OP_FIND: u64 = 8;
 const FS_OP_SYMLINK: u64 = 9;
 const FS_OP_CHMOD: u64 = 10;
 const FS_OP_CHOWN: u64 = 11;
+const FS_OP_STATFS: u64 = 12;
+const FS_OP_GROUPSTAT: u64 = 13;
 
 /// Размер записи каталога в буфере user-программы (совпадает с
 /// `struct fs_entry` в programs/files/main.c).
@@ -1244,6 +1246,64 @@ extern "C" fn sys_fs(regs: *mut u64) {
                 (r.is_ok(), crate::vfs::permission_denied())
             });
             fs_result(regs, if ok { 0 } else { fs_error(denied) });
+        }
+        FS_OP_STATFS => {
+            if a == 0 || !user_range_w(a, 64) {
+                fs_result(regs, -1);
+                return;
+            }
+            let sb = crate::scheduler::with_vfs(|_| crate::vitafs::mounted_sb().copied());
+            let Some(sb) = sb else {
+                fs_result(regs, -1);
+                return;
+            };
+            let mut raw = [0u8; 64];
+            let mut put = |o: usize, v: u32| raw[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            put(0, sb.total_blocks);
+            put(4, sb.free_blocks);
+            put(8, sb.total_inodes);
+            put(12, sb.free_inodes);
+            put(16, sb.block_size);
+            put(20, sb.group_count);
+            put(24, sb.inode_size);
+            put(28, sb.blocks_per_group);
+            put(32, sb.inodes_per_group);
+            put(36, sb.journal_start);
+            put(40, sb.journal_blocks);
+            put(44, sb.gdt_start);
+            put(48, sb.gdt_blocks);
+            put(52, sb.root_inode);
+            put(56, sb.flags);
+            put(60, sb.mkfs_time);
+            fs_result(regs, if copy_to_user(a, &raw) { 0 } else { -1 });
+        }
+        FS_OP_GROUPSTAT => {
+            if b == 0 || !user_range_w(b, 32) {
+                fs_result(regs, -1);
+                return;
+            }
+            let idx = a as u32;
+            let desc = crate::scheduler::with_vfs(|_| {
+                let sb = crate::vitafs::mounted_sb().copied()?;
+                if idx >= sb.group_count {
+                    return None;
+                }
+                crate::vitafs::read_group_desc(&sb, idx)
+            });
+            let Some(d) = desc else {
+                fs_result(regs, -1);
+                return;
+            };
+            let mut raw = [0u8; 32];
+            let mut put = |o: usize, v: u32| raw[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            put(0, d.block_bitmap);
+            put(4, d.inode_bitmap);
+            put(8, d.inode_table);
+            put(12, d.free_blocks);
+            put(16, d.free_inodes);
+            put(20, d.used_dirs);
+            put(24, d.flags);
+            fs_result(regs, if copy_to_user(b, &raw) { 0 } else { -1 });
         }
         FS_OP_FIND => {
             let max_bytes = (c as usize).min(65536);

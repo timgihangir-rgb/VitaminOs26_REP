@@ -1,5 +1,5 @@
 // src/vga.rs
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 const VGA_BUFFER: *mut u8 = 0xb8000 as *mut u8;
 
@@ -107,9 +107,6 @@ const SEQ_INDEX: u16 = 0x3C4;
 const SEQ_DATA: u16 = 0x3C5;
 const MISC_OUTPUT: u16 = 0x3C2;
 
-/// Буфер для чтения текущего аппаратного шрифта 8x16 из plane 2.
-static mut FONT_BUF: [u8; 8192] = [0; 8192];
-
 /// Тайл 8x16: 256 глифов по 16 байт, индекс глифа = байт кодовой страницы
 /// (см. `code_page`). Тот же бинарник, что у композитора, - и кириллица
 /// рисуется одинаково в графическом и в текстовом режиме.
@@ -197,12 +194,13 @@ fn seq_write(idx: u8, val: u8) {
 /// sequencer Character Map Select (0x35): перекрывает оба генератора и QEMU,
 /// и реальное железо.
 fn load_font_8x16() {
+    let mut font_buf = [0u8; 8192];
     unsafe {
         gc_write(0x05, 0x00);
         gc_write(0x06, 0x0C);
         gc_write(0x04, 0x02);
         for i in 0..8192 {
-            FONT_BUF[i] = core::ptr::read_volatile(VGA_BUFFER.add(i));
+            font_buf[i] = core::ptr::read_volatile(VGA_BUFFER.add(i));
         }
         // Латиницу оставляем BIOS-овскую: она в 8x16 отполирована годами и
         // ASCII у нас с BIOS совпадает байт в байт. А кириллицу BIOS не
@@ -213,7 +211,7 @@ fn load_font_8x16() {
         // буквы выглядели одинаково в обоих режимах.
         for &code in CYRILLIC_CODES {
             let c = code as usize;
-            FONT_BUF[c * 32..c * 32 + 16].copy_from_slice(&FONT[c * 16..c * 16 + 16]);
+            font_buf[c * 32..c * 32 + 16].copy_from_slice(&FONT[c * 16..c * 16 + 16]);
         }
 
         seq_write(0x02, 0x04);
@@ -225,7 +223,7 @@ fn load_font_8x16() {
 
         for base in [8192usize, 16384, 24576] {
             for i in 0..8192 {
-                core::ptr::write_volatile(VGA_BUFFER.add(base + i), FONT_BUF[i]);
+                core::ptr::write_volatile(VGA_BUFFER.add(base + i), font_buf[i]);
             }
         }
 
@@ -759,6 +757,11 @@ use x86_64::instructions::port::Port;
 
 const COM1: u16 = 0x3F8;
 
+/// Есть ли на машине живой UART на COM1. На ноутбуках без COM-порта LSR
+/// читается как 0x00 или 0xFF; без этой проверки serial_putchar ждал бы
+/// бит THRE вечно и вешал загрузку до первого вывода на экран.
+static SERIAL_OK: AtomicBool = AtomicBool::new(false);
+
 fn outb(port: u16, val: u8) {
     unsafe { Port::new(port).write(val); }
 }
@@ -775,21 +778,31 @@ fn serial_init() {
     outb(COM1 + 3, 0x03);
     outb(COM1 + 2, 0xC7);
     outb(COM1 + 4, 0x0B);
+    let lsr = inb(COM1 + 5);
+    SERIAL_OK.store(lsr != 0xFF && (lsr & 0x20) != 0, Relaxed);
 }
 
 pub fn serial_putchar(c: u8) {
-    while (inb(COM1 + 5) & 0x20) == 0 {}
+    if !SERIAL_OK.load(Relaxed) {
+        return;
+    }
+    let mut spins = 100_000u32;
+    while (inb(COM1 + 5) & 0x20) == 0 {
+        spins -= 1;
+        if spins == 0 {
+            return;
+        }
+    }
     outb(COM1 + 0, c);
 }
 
 /// Пишет строку в COM1 без аллокаций (для debug-вывода из прерываний).
 /// Пишет строку в COM1 без вытеснения (маркеры диагностики не рвутся).
 pub fn serial_write_atomic(s: &str) {
-    crate::sync::locked(|| {
-        for b in s.bytes() {
-            serial_putchar(b);
-        }
-    });
+    let _g = crate::sync::SerialLock::lock();
+    for b in s.bytes() {
+        serial_putchar(b);
+    }
 }
 
 pub fn serial_write(s: &str) {

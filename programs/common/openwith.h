@@ -129,6 +129,10 @@ static int ow_is_image_path(const char *path) {
            ow_path_has_ext(path, ".jpeg");
 }
 
+static int ow_is_audio_path(const char *path) {
+    return ow_path_has_ext(path, ".wav");
+}
+
 static int ow_is_text_path(const char *path) {
     static const char *exts[] = {
         ".txt", ".md", ".markdown", ".log", ".conf", ".cfg", ".ini",

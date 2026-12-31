@@ -50,7 +50,8 @@ struct Desk {
     fg: Option<usize>,
 }
 
-static mut DESKS: [Option<Desk>; COUNT] = [None, None, None, None];
+static DESKS: crate::sync::Cell<[Option<Desk>; COUNT], crate::sync::DeskLock> =
+    crate::sync::Cell::new([None, None, None, None]);
 /// Индекс активного стола.
 static FOCUS: AtomicUsize = AtomicUsize::new(0);
 
@@ -59,15 +60,8 @@ static FOCUS: AtomicUsize = AtomicUsize::new(0);
 static SESSION_MEM: Spinlock<Option<crate::sysinfo::MemInfo>> = Spinlock::new(None);
 static SESSION_UID: AtomicU16 = AtomicU16::new(0);
 
-fn desks() -> &'static mut [Option<Desk>; COUNT] {
-    unsafe { &mut DESKS }
-}
-
-fn desk(i: usize) -> Option<&'static mut Desk> {
-    if i >= COUNT {
-        return None;
-    }
-    unsafe { DESKS.as_mut().get_unchecked_mut(i).as_mut() }
+fn with_desks<R>(f: impl FnOnce(&mut [Option<Desk>; COUNT]) -> R) -> R {
+    crate::sync::locked_with_kind::<crate::sync::DeskLock, _>(|g| f(DESKS.get(g)))
 }
 
 /// Активный стол.
@@ -89,10 +83,8 @@ pub fn session_mem() -> Option<crate::sysinfo::MemInfo> {
 pub fn current() -> usize {
     let pid = scheduler::current_pid();
     for i in 0..COUNT {
-        if let Some(d) = desk(i) {
-            if d.shell == pid {
-                return i;
-            }
+        if with_desks(|ds| ds[i].as_ref().map_or(false, |d| d.shell == pid)) {
+            return i;
         }
     }
     focused()
@@ -128,21 +120,40 @@ fn new_desk(shell: usize, cwd: String) -> Desk {
 
 /// Снимает содержимое экрана стола `i` в его личный буфер.
 fn save(i: usize) {
-    let Some(d) = desk(i) else { return };
-    vga::screen_snapshot(&mut d.screen);
-    d.cur = vga::hw_cursor_pos();
-    if !scheduler::vfs_ptr().is_null() {
-        d.cwd = scheduler::with_vfs(|vfs| vfs.pwd());
-    }
+    let cwd = if scheduler::vfs_ready() {
+        Some(scheduler::with_vfs(|vfs| vfs.pwd()))
+    } else {
+        None
+    };
+    let cur = vga::hw_cursor_pos();
+    with_desks(|ds| {
+        if let Some(d) = ds.get_mut(i).and_then(|x| x.as_mut()) {
+            vga::screen_snapshot(&mut d.screen);
+            d.cur = cur;
+            if let Some(c) = cwd {
+                d.cwd = c;
+            }
+        }
+    });
 }
 
 /// Выводит сохранённый экран стола `i` на дисплей.
 fn load(i: usize) {
-    let Some(d) = desk(i) else { return };
-    vga::screen_restore(&d.screen);
-    vga::set_hw_cursor(d.cur.0, d.cur.1);
-    if !scheduler::vfs_ptr().is_null() {
-        scheduler::with_vfs(|vfs| vfs.set_cwd(&d.cwd));
+    let cwd = with_desks(|ds| {
+        let d = ds.get_mut(i).and_then(|x| x.as_mut())?;
+        vga::screen_restore(&d.screen);
+        vga::set_hw_cursor(d.cur.0, d.cur.1);
+        Some(core::mem::take(&mut d.cwd))
+    });
+    if let Some(cwd) = cwd {
+        if scheduler::vfs_ready() {
+            scheduler::with_vfs(|vfs| vfs.set_cwd(&cwd));
+        }
+        with_desks(|ds| {
+            if let Some(d) = ds.get_mut(i).and_then(|x| x.as_mut()) {
+                d.cwd = cwd;
+            }
+        });
     }
 }
 
@@ -150,9 +161,11 @@ fn load(i: usize) {
 /// стол снова свободен для следующей.
 pub fn clear_fg() {
     let me = current();
-    if let Some(d) = desk(me) {
-        d.fg = None;
-    }
+    with_desks(|ds| {
+        if let Some(d) = ds.get_mut(me).and_then(|x| x.as_mut()) {
+            d.fg = None;
+        }
+    });
 }
 
 /// Запоминает foreground-программу стола текущей задачи. Вызывается из
@@ -160,9 +173,11 @@ pub fn clear_fg() {
 /// приостановило и её тоже.
 pub fn set_fg(pid: usize) {
     let me = current();
-    if let Some(d) = desk(me) {
-        d.fg = Some(pid);
-    }
+    with_desks(|ds| {
+        if let Some(d) = ds.get_mut(me).and_then(|x| x.as_mut()) {
+            d.fg = Some(pid);
+        }
+    });
 }
 
 /// Ставит стол `n` активным. false — если такой стол есть, но он уже активен
@@ -183,30 +198,34 @@ pub fn activate(n: usize) -> bool {
     if n == prev {
         return false;
     }
-    let Some(_) = desk(n) else {
+    if !with_desks(|ds| ds.get(n).and_then(|x| x.as_ref()).is_some()) {
         return false;
-    };
+    }
     FOCUS.store(n, Ordering::SeqCst);
 
     // 1. Уходящий стол запоминает экран и засыпает. Его foreground-программа
     //    тоже засыпает: она пишет прямо в 0xB8000 и иначе затирала бы экран
     //    нового стола.
     save(prev);
-    if let Some(d) = desk(prev) {
-        if let Some(pid) = d.fg {
-            scheduler::pause(pid);
-        }
-        scheduler::pause(d.shell);
+    let (prev_fg, prev_shell) = with_desks(|ds| {
+        let d = ds[prev].as_ref().unwrap();
+        (d.fg, d.shell)
+    });
+    if let Some(pid) = prev_fg {
+        scheduler::pause(pid);
     }
+    scheduler::pause(prev_shell);
 
     // 2. Новый стол выводит своё и просыпается.
     load(n);
-    if let Some(d) = desk(n) {
-        if let Some(pid) = d.fg {
-            scheduler::resume(pid);
-        }
-        scheduler::resume(d.shell);
+    let (next_fg, next_shell) = with_desks(|ds| {
+        let d = ds[n].as_ref().unwrap();
+        (d.fg, d.shell)
+    });
+    if let Some(pid) = next_fg {
+        scheduler::resume(pid);
     }
+    scheduler::resume(next_shell);
     true
 }
 
@@ -242,9 +261,7 @@ pub fn start_text_shells(
         Some(vfs),
     )?;
     let d0 = new_desk(pid0, root);
-    if let Some(slot) = desks().first_mut() {
-        *slot = Some(d0);
-    }
+    with_desks(|ds| ds[0] = Some(d0));
 
     let total = count();
     for i in 1..total {
@@ -259,9 +276,11 @@ pub fn start_text_shells(
         ) {
             Some(pid) => {
                 let d = new_desk(pid, cwd);
-                if let Some(slot) = desks().get_mut(i) {
-                    *slot = Some(d);
-                }
+                with_desks(|ds| {
+                    if let Some(slot) = ds.get_mut(i) {
+                        *slot = Some(d);
+                    }
+                });
             }
             None => {
                 vga::serial_write_atomic("[desk] no free task slot for desk");
@@ -280,7 +299,17 @@ pub fn respawn(index: usize, vfs: &mut crate::vfs::Vfs) -> Option<usize> {
         return None;
     }
     let uid = SESSION_UID.load(Ordering::SeqCst);
-    let cwd = desk(index).map(|d| d.cwd.clone())?;
+    let desk_cwd = with_desks(|ds| {
+        ds.get_mut(index)
+            .and_then(|x| x.as_mut())
+            .map(|d| core::mem::take(&mut d.cwd))
+    })?;
+    let cwd = desk_cwd.clone();
+    with_desks(|ds| {
+        if let Some(d) = ds.get_mut(index).and_then(|x| x.as_mut()) {
+            d.cwd = desk_cwd;
+        }
+    });
     let name = format!("desk{}", index + 1);
     let pid = crate::exec::launch_shell_task(
         &name,
@@ -289,13 +318,18 @@ pub fn respawn(index: usize, vfs: &mut crate::vfs::Vfs) -> Option<usize> {
         true,
         Some(vfs),
     )?;
-    if let Some(d) = desk(index) {
-        d.shell = pid;
-        d.fg = None;
-        d.cwd = cwd;
-        if focused() == index {
-            scheduler::resume(pid);
+    let resume = with_desks(|ds| {
+        if let Some(d) = ds.get_mut(index).and_then(|x| x.as_mut()) {
+            d.shell = pid;
+            d.fg = None;
+            d.cwd = cwd;
+            focused() == index
+        } else {
+            false
         }
+    });
+    if resume {
+        scheduler::resume(pid);
     }
     Some(pid)
 }

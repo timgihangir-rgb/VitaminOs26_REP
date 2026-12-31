@@ -383,7 +383,7 @@ fn gd_encode(desc: &GroupDesc, out: &mut [u8; GD_SIZE]) {
     out[GD_CHECKSUM_OFF..GD_CHECKSUM_OFF + 4].copy_from_slice(&c.to_le_bytes());
 }
 
-fn read_group_desc(sb: &Superblock, g: u32) -> Option<GroupDesc> {
+pub fn read_group_desc(sb: &Superblock, g: u32) -> Option<GroupDesc> {
     if g >= sb.group_count {
         return None;
     }
@@ -493,27 +493,30 @@ fn fs_write_block(bno: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
 }
 
 pub fn capture_dirty_inodes_into_wal() -> bool {
-    static mut RAW: [u8; INODE_SIZE] = [0; INODE_SIZE];
-    static mut BUF: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
+    static RAW: crate::sync::TaskCell<[u8; INODE_SIZE]> = crate::sync::TaskCell::new([0; INODE_SIZE]);
+    static BUF: crate::sync::TaskCell<[u8; BLOCK_SIZE]> = crate::sync::TaskCell::new([0; BLOCK_SIZE]);
     // Вызывается из wal::commit_all под VFS_LOCK; диск/кэш внутри уже умеют
     // ждать с прерываниями, поэтому здесь without_interrupts не нужен.
-    unsafe {
+    crate::sync::vfs_locked(|g| {
         let sb = current_sb();
+        let raw = RAW.get(g);
+        let buf = BUF.get(g);
         for i in 0..INODE_CACHE_SLOTS {
-            if ITABLE[i].state != IState::Dirty {
-                continue;
-            }
-            let ino = ITABLE[i].ino;
-            let raw: &mut [u8; INODE_SIZE] = &mut RAW;
-            ITABLE[i].node.encode(raw);
-            let g = ino / INODES_PER_GROUP;
+            let (ino, mut node) = {
+                let c = ICACHE.get(g);
+                if c.table[i].state != IState::Dirty {
+                    continue;
+                }
+                (c.table[i].ino, c.table[i].node)
+            };
+            node.encode(raw);
+            let grp = ino / INODES_PER_GROUP;
             let local = ino % INODES_PER_GROUP;
-            let Some(desc) = read_group_desc(&sb, g) else {
+            let Some(desc) = read_group_desc(&sb, grp) else {
                 return false;
             };
             let blk = (desc.inode_table + local / INODES_PER_BLOCK) as u64;
             let off = (local % INODES_PER_BLOCK) as usize * INODE_SIZE;
-            let buf: &mut [u8; BLOCK_SIZE] = &mut BUF;
             if !fs_read_block(blk, buf) {
                 return false;
             }
@@ -521,10 +524,10 @@ pub fn capture_dirty_inodes_into_wal() -> bool {
             if !crate::wal::stage(blk, buf) {
                 return false;
             }
-            ITABLE[i].state = IState::Clean;
+            ICACHE.get(g).table[i].state = IState::Clean;
         }
         true
-    }
+    })
 }
 
 // ─── Дисковый inode ───────────────────────────────────────────────────────
@@ -878,15 +881,6 @@ struct IEntry {
     pins: u32,
 }
 
-static mut ICLOCK: u64 = 0;
-static mut ITABLE: [IEntry; INODE_CACHE_SLOTS] = [IEntry {
-    ino: 0,
-    node: DiskInode::zeroed(TYPE_FREE),
-    state: IState::Free,
-    stamp: 0,
-    pins: 0,
-}; INODE_CACHE_SLOTS];
-
 #[derive(Clone, Copy)]
 struct IcacheUndo {
     idx: usize,
@@ -896,46 +890,112 @@ struct IcacheUndo {
     pins: u32,
 }
 
-static mut ICACHE_UNDO: [IcacheUndo; INODE_CACHE_SLOTS] = [IcacheUndo {
-    idx: 0,
-    ino: 0,
-    node: DiskInode::zeroed(TYPE_FREE),
-    state: IState::Free,
-    pins: 0,
-}; INODE_CACHE_SLOTS];
-static mut ICACHE_UNDO_N: usize = 0;
-
-unsafe fn icache_note(idx: usize) {
-    if !crate::wal::txn_active() {
-        return;
-    }
-    let mut i = 0;
-    while i < ICACHE_UNDO_N {
-        if ICACHE_UNDO[i].idx == idx {
-            return;
-        }
-        i += 1;
-    }
-    if ICACHE_UNDO_N >= INODE_CACHE_SLOTS {
-        return;
-    }
-    let e = &ITABLE[idx];
-    ICACHE_UNDO[ICACHE_UNDO_N] = IcacheUndo {
-        idx,
-        ino: e.ino,
-        node: e.node,
-        state: e.state,
-        pins: e.pins,
-    };
-    ICACHE_UNDO_N += 1;
+struct InodeCache {
+    clock: u64,
+    table: [IEntry; INODE_CACHE_SLOTS],
+    undo: [IcacheUndo; INODE_CACHE_SLOTS],
+    undo_n: usize,
+    stats: (u64, u64),
 }
 
+impl InodeCache {
+    const EMPTY: InodeCache = InodeCache {
+        clock: 0,
+        table: [IEntry {
+            ino: 0,
+            node: DiskInode::zeroed(TYPE_FREE),
+            state: IState::Free,
+            stamp: 0,
+            pins: 0,
+        }; INODE_CACHE_SLOTS],
+        undo: [IcacheUndo {
+            idx: 0,
+            ino: 0,
+            node: DiskInode::zeroed(TYPE_FREE),
+            state: IState::Free,
+            pins: 0,
+        }; INODE_CACHE_SLOTS],
+        undo_n: 0,
+        stats: (0, 0),
+    };
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn note(&mut self, idx: usize) {
+        if !crate::wal::txn_active() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.undo_n {
+            if self.undo[i].idx == idx {
+                return;
+            }
+            i += 1;
+        }
+        if self.undo_n >= INODE_CACHE_SLOTS {
+            return;
+        }
+        let e = &self.table[idx];
+        self.undo[self.undo_n] = IcacheUndo {
+            idx,
+            ino: e.ino,
+            node: e.node,
+            state: e.state,
+            pins: e.pins,
+        };
+        self.undo_n += 1;
+    }
+
+    fn pick_victim(&mut self, ino: u32) -> Option<usize> {
+        let mut free_idx = None;
+        let mut lru_idx = None;
+        let mut lru_stamp = u64::MAX;
+        let mut i = 0;
+        while i < INODE_CACHE_SLOTS {
+            let e = &self.table[i];
+            match e.state {
+                IState::Free => {
+                    if free_idx.is_none() {
+                        free_idx = Some(i);
+                    }
+                }
+                _ => {
+                    if e.ino == ino {
+                        self.note(i);
+                        return Some(i);
+                    }
+                    if e.pins == 0 && e.stamp < lru_stamp {
+                        lru_stamp = e.stamp;
+                        lru_idx = Some(i);
+                    }
+                }
+            }
+            i += 1;
+        }
+        let idx = free_idx.or(lru_idx)?;
+        self.note(idx);
+        if self.table[idx].state == IState::Dirty {
+            let e = self.table[idx];
+            if !write_inode(&current_sb(), e.ino, &e.node) {
+                return None;
+            }
+        }
+        Some(idx)
+    }
+}
+
+static ICACHE: crate::sync::TaskCell<InodeCache> = crate::sync::TaskCell::new(InodeCache::EMPTY);
+
 pub fn icache_rollback() {
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-        while ICACHE_UNDO_N > 0 {
-            ICACHE_UNDO_N -= 1;
-            let u = ICACHE_UNDO[ICACHE_UNDO_N];
-            let e = &mut ITABLE[u.idx];
+    crate::sync::vfs_locked(|g| {
+        let c = ICACHE.get(g);
+        while c.undo_n > 0 {
+            c.undo_n -= 1;
+            let u = c.undo[c.undo_n];
+            let e = &mut c.table[u.idx];
             e.ino = u.ino;
             e.node = u.node;
             e.state = u.state;
@@ -945,98 +1005,55 @@ pub fn icache_rollback() {
 }
 
 pub fn icache_undo_clear() {
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-        ICACHE_UNDO_N = 0;
+    crate::sync::vfs_locked(|g| {
+        ICACHE.get(g).undo_n = 0;
     });
-}
-
-static mut ICACHE_STATS: (u64, u64) = (0, 0);
-
-unsafe fn itick() -> u64 {
-    let p = &mut ICLOCK as *mut u64;
-    let v = core::ptr::read_volatile(p) + 1;
-    core::ptr::write_volatile(p, v);
-    v
-}
-
-unsafe fn ipick_victim(ino: u32) -> Option<usize> {
-    let mut free_idx = None;
-    let mut lru_idx = None;
-    let mut lru_stamp = u64::MAX;
-    let mut i = 0;
-    while i < INODE_CACHE_SLOTS {
-        let e = &ITABLE[i];
-        match e.state {
-            IState::Free => {
-                if free_idx.is_none() {
-                    free_idx = Some(i);
-                }
-            }
-            _ => {
-                if e.ino == ino {
-                    icache_note(i);
-                    return Some(i);
-                }
-                if e.pins == 0 && e.stamp < lru_stamp {
-                    lru_stamp = e.stamp;
-                    lru_idx = Some(i);
-                }
-            }
-        }
-        i += 1;
-    }
-    let idx = free_idx.or(lru_idx)?;
-    icache_note(idx);
-    if ITABLE[idx].state == IState::Dirty {
-        let e = ITABLE[idx];
-        if !write_inode(&current_sb(), e.ino, &e.node) {
-            return None;
-        }
-    }
-    Some(idx)
 }
 
 pub fn iget(sb: &Superblock, ino: u32) -> Option<DiskInode> {
     // Доступ к inode-кэшу сериализован VFS_LOCK; вытеснение внутри чтения
     // блока безопасно (прерывания не гасим, UI/таймер продолжают работать).
-    unsafe {
+    crate::sync::vfs_locked(|g| {
+        let c = ICACHE.get(g);
         let mut i = 0;
         while i < INODE_CACHE_SLOTS {
-            if ITABLE[i].state != IState::Free && ITABLE[i].ino == ino {
-                ITABLE[i].stamp = itick();
-                let (hp, _) = &mut ICACHE_STATS;
-                core::ptr::write_volatile(hp, core::ptr::read_volatile(hp) + 1);
-                return Some(ITABLE[i].node);
+            if c.table[i].state != IState::Free && c.table[i].ino == ino {
+                let stamp = c.tick();
+                c.table[i].stamp = stamp;
+                c.stats.0 = c.stats.0.wrapping_add(1);
+                return Some(c.table[i].node);
             }
             i += 1;
         }
-        let (_, mp) = &mut ICACHE_STATS;
-        core::ptr::write_volatile(mp, core::ptr::read_volatile(mp) + 1);
+        c.stats.1 = c.stats.1.wrapping_add(1);
         let node = read_inode(sb, ino)?;
-        let idx = ipick_victim(ino)?;
-        let e = &mut ITABLE[idx];
+        let idx = c.pick_victim(ino)?;
+        let stamp = c.tick();
+        let e = &mut c.table[idx];
         e.ino = ino;
         e.node = node;
         e.state = IState::Clean;
-        e.stamp = itick();
+        e.stamp = stamp;
         e.pins = 0;
         Some(node)
-    }
+    })
 }
 
 pub fn iput(_sb: &Superblock, ino: u32, node: &DiskInode) -> bool {
-    unsafe {
-        let idx = match ipick_victim(ino) {
+    crate::sync::vfs_locked(|g| {
+        let c = ICACHE.get(g);
+        let idx = match c.pick_victim(ino) {
             Some(i) => i,
             None => return false,
         };
-        let e = &mut ITABLE[idx];
+        let stamp = c.tick();
+        let e = &mut c.table[idx];
         e.ino = ino;
         e.node = *node;
         e.state = IState::Dirty;
-        e.stamp = itick();
+        e.stamp = stamp;
         true
-    }
+    })
 }
 
 pub fn set_owner(sb: &Superblock, ino: u32, uid: u16) -> bool {
@@ -1084,11 +1101,7 @@ fn refresh_superblock_counts() {
     let mut buf = [0u8; BLOCK_SIZE];
     fixed.encode(&mut buf);
     if fs_write_block(0, &buf) {
-        x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-            if let Some(slot) = MOUNT_SB.as_mut() {
-                *slot = fixed;
-            }
-        });
+        set_mount_sb(Some(fixed));
     }
 }
 
@@ -1104,14 +1117,15 @@ pub fn sync_all() -> bool {
 }
 
 pub fn iflush_all() -> bool {
-    unsafe {
+    crate::sync::vfs_locked(|g| {
         let sb = current_sb();
+        let c = ICACHE.get(g);
         let mut ok = true;
         let mut i = 0;
         while i < INODE_CACHE_SLOTS {
-            if ITABLE[i].state == IState::Dirty {
-                if write_inode(&sb, ITABLE[i].ino, &ITABLE[i].node) {
-                    ITABLE[i].state = IState::Clean;
+            if c.table[i].state == IState::Dirty {
+                if write_inode(&sb, c.table[i].ino, &c.table[i].node) {
+                    c.table[i].state = IState::Clean;
                 } else {
                     ok = false;
                 }
@@ -1119,16 +1133,17 @@ pub fn iflush_all() -> bool {
             i += 1;
         }
         ok
-    }
+    })
 }
 
 #[allow(dead_code)]
 pub fn idrop_all() {
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+    crate::sync::vfs_locked(|g| {
+        let c = ICACHE.get(g);
         let mut i = 0;
         while i < INODE_CACHE_SLOTS {
-            ITABLE[i].state = IState::Free;
-            ITABLE[i].pins = 0;
+            c.table[i].state = IState::Free;
+            c.table[i].pins = 0;
             i += 1;
         }
     });
@@ -1136,11 +1151,12 @@ pub fn idrop_all() {
 
 #[allow(dead_code)]
 pub fn pin(ino: u32) -> bool {
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+    crate::sync::vfs_locked(|g| {
+        let c = ICACHE.get(g);
         let mut i = 0;
         while i < INODE_CACHE_SLOTS {
-            if ITABLE[i].state != IState::Free && ITABLE[i].ino == ino {
-                ITABLE[i].pins += 1;
+            if c.table[i].state != IState::Free && c.table[i].ino == ino {
+                c.table[i].pins += 1;
                 return true;
             }
             i += 1;
@@ -1151,13 +1167,14 @@ pub fn pin(ino: u32) -> bool {
 
 #[allow(dead_code)]
 pub fn unpin(ino: u32) {
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+    crate::sync::vfs_locked(|g| {
+        let c = ICACHE.get(g);
         let mut i = 0;
         while i < INODE_CACHE_SLOTS {
-            if ITABLE[i].state != IState::Free && ITABLE[i].ino == ino
-                && ITABLE[i].pins > 0
+            if c.table[i].state != IState::Free && c.table[i].ino == ino
+                && c.table[i].pins > 0
             {
-                ITABLE[i].pins -= 1;
+                c.table[i].pins -= 1;
                 return;
             }
             i += 1;
@@ -2263,12 +2280,19 @@ pub fn dir_move(
 }
 
 // ─── Форматирование, монтирование, fsck ───────────────────────────────────
-static mut MOUNT_SB: Option<Superblock> = None;
+static MOUNT_SB: crate::sync::TaskCell<Option<&'static Superblock>> = crate::sync::TaskCell::new(None);
 
 pub fn mounted_sb() -> Option<&'static Superblock> {
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-        MOUNT_SB.as_ref()
-    })
+    crate::sync::vfs_locked(|g| *MOUNT_SB.get(g))
+}
+
+fn set_mount_sb(sb: Option<Superblock>) {
+    // shortcut: каждый remount/format оставляет один Superblock в куче
+    // (нужен стабильный &'static для существующих вызывающих); обновить на
+    // владение под локом, когда remount станет частым.
+    crate::sync::vfs_locked(|g| {
+        *MOUNT_SB.get(g) = sb.map(|s| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(s)));
+    });
 }
 
 pub fn format_image() -> bool {
@@ -2369,9 +2393,9 @@ pub fn format_image() -> bool {
         }
         sb.free_blocks = total_free;
     }
-    unsafe { MOUNT_SB = Some(sb) };
+    set_mount_sb(Some(sb));
     if !write_inode(&sb, ROOT_INODE, &root) {
-        unsafe { MOUNT_SB = None };
+        set_mount_sb(None);
         return false;
     }
     sync_all();
@@ -2379,7 +2403,7 @@ pub fn format_image() -> bool {
     let mut buf = [0u8; BLOCK_SIZE];
     sb.encode(&mut buf);
     if !fs_write_block(0, &buf) {
-        unsafe { MOUNT_SB = None };
+        set_mount_sb(None);
         return false;
     }
     let mut check = [0u8; BLOCK_SIZE];
@@ -2389,7 +2413,7 @@ pub fn format_image() -> bool {
     match Superblock::decode(&check) {
         Some(decoded) if decoded.validate() => {}
         _ => {
-            unsafe { MOUNT_SB = None };
+            set_mount_sb(None);
             return false;
         }
     }
@@ -2410,18 +2434,15 @@ fn try_mount_at_current() -> bool {
     if !crate::wal::recover() {
         return false;
     }
-    unsafe { MOUNT_SB = Some(sb) };
+    set_mount_sb(Some(sb));
     if !fsck_lite(&sb) || !sync_all() {
-        unsafe { MOUNT_SB = None };
+        set_mount_sb(None);
         return false;
     }
     true
 }
 
-pub fn try_mount() -> bool {
-    if !crate::blockdev::present() {
-        return false;
-    }
+fn try_mount_current_disk() -> bool {
     crate::blockdev::set_block_offset(0);
     idrop_all();
     crate::bcache::drop_all();
@@ -2441,6 +2462,28 @@ pub fn try_mount() -> bool {
             crate::bcache::drop_all();
         }
     }
+    false
+}
+
+pub fn try_mount() -> bool {
+    if !crate::blockdev::present() {
+        return false;
+    }
+    if try_mount_current_disk() {
+        return true;
+    }
+    // Загрузились с USB, а внутри ноутбука есть свой SATA-диск с другой ФС:
+    // по умолчанию активен AHCI, поэтому ищем VITAFS среди всех дисков.
+    let original = crate::blockdev::active();
+    for d in crate::blockdev::scan() {
+        if d.id == original {
+            continue;
+        }
+        if crate::blockdev::select(d.id) && try_mount_current_disk() {
+            return true;
+        }
+    }
+    let _ = crate::blockdev::select(original);
     false
 }
 
@@ -2838,7 +2881,7 @@ pub fn fsck_lite(sb: &Superblock) -> bool {
         fixed.encode(&mut sbuf);
         ok &= fs_write_block(0, &sbuf);
         if ok && crate::wal::commit() {
-            unsafe { MOUNT_SB = Some(fixed) };
+            set_mount_sb(Some(fixed));
             crate::vga::serial_write_atomic("[fsck] fixed bitmaps/counters\n");
             return true;
         }

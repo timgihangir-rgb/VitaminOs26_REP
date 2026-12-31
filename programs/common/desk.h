@@ -41,6 +41,7 @@
     X(SETTINGS, WIN_KIND_SETTINGS, "settings", "Settings", WIN_ICON_SETTINGS, 820, 560, 0) \
     X(SHORTCUTS, WIN_KIND_SHORTCUTS, "shortcuts", "Shortcuts", WIN_ICON_SHORTCUTS, 720, 470, 0) \
     X(VIEWER, WIN_KIND_VIEWER, "viewer", "Viewer", WIN_ICON_VIEWER, 820, 560, DESK_APP_FLAG_OPENABLE) \
+    X(PLAYER, WIN_KIND_PLAYER, "player", "Player", WIN_ICON_PLAYER, 500, 240, DESK_APP_FLAG_OPENABLE) \
     X(OPENTESTER, WIN_KIND_OPENTESTER, "opentester", "OpenTester", WIN_ICON_OPENTESTER, 560, 360, DESK_APP_FLAG_OPENABLE) \
     X(OPENWITH, WIN_KIND_OPENWITH, "openwith", "Open With", WIN_ICON_OPENWITH, 460, 400, DESK_APP_FLAG_HIDDEN)
 
@@ -103,6 +104,8 @@ static int desk_app_width(int idx) {
         return gfx_cfg.editor_w;
     if (idx == DESK_APP_VIEWER_INDEX)
         return gfx_cfg.viewer_w;
+    if (idx == DESK_APP_PLAYER_INDEX)
+        return gfx_cfg.player_w;
     return desk_apps[idx].w;
 }
 
@@ -113,6 +116,8 @@ static int desk_app_height(int idx) {
         return gfx_cfg.editor_h;
     if (idx == DESK_APP_VIEWER_INDEX)
         return gfx_cfg.viewer_h;
+    if (idx == DESK_APP_PLAYER_INDEX)
+        return gfx_cfg.player_h;
     return desk_apps[idx].h;
 }
 

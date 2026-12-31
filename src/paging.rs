@@ -13,6 +13,7 @@ use x86_64::{
 };
 
 use crate::memory::{FRAME_ALLOC, PHYS_MEM_OFFSET};
+use crate::sync::SyncGuard;
 
 // User pages live in the first pml4[0] subtree (below 512 GiB).
 pub const USER_START: u64 = 0x400000;
@@ -54,12 +55,12 @@ fn identity_flags() -> PageTableFlags {
 // Сетка по монитору бывает и 160x45 (12800 байт) — это уже восемь страниц,
 // а писать за пределы тени нельзя: ring 3-программа поверх текста заделала
 // бы чужие данные.
-static mut VGA_SHADOW: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+static VGA_SHADOW: crate::sync::Once<alloc::vec::Vec<u64>> = crate::sync::Once::new();
 
 /// Физические адреса страниц тени по 4 КиБ, начиная с отображённой на
 /// 0xB8000. Пустой срез — тени нет, система работает в текстовом режиме.
 pub fn vga_shadow() -> &'static [u64] {
-    unsafe { &*core::ptr::addr_of!(VGA_SHADOW) }
+    VGA_SHADOW.get_ref().map_or(&[], |v| v.as_slice())
 }
 
 /// Разбивает huge-страницу ядра 0..2 МиБ на 4 КиБ записи и подменяет текстовый
@@ -67,26 +68,32 @@ pub fn vga_shadow() -> &'static [u64] {
 /// Возвращает их физические адреса. Вызывать один раз, до создания адресных
 /// пространств задач: страницы тени копируются в каждое из них.
 pub unsafe fn install_vga_shadow(pages: usize) -> Option<&'static [u64]> {
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        if !VGA_SHADOW.is_empty() {
-            return Some(vga_shadow());
+    if let Some(shadow) = VGA_SHADOW.get_ref() {
+        return Some(shadow.as_slice());
+    }
+    let pages = pages.max(1);
+    // Резерв кучи делаем до взятия IRQ-лока: аллокация под выключенными
+    // прерываниями рискует навсегда встать, если лок кучи держит вытесненная
+    // на этом же CPU задача.
+    let mut frames = alloc::vec::Vec::with_capacity(pages);
+    crate::sync::locked_with(|g| {
+        if let Some(shadow) = VGA_SHADOW.get_ref() {
+            return Some(shadow.as_slice());
         }
-        let pages = pages.max(1);
-        let alloc = &mut FRAME_ALLOC;
-        let mut frames = alloc::vec::Vec::with_capacity(pages);
+        let mut alloc = FRAME_ALLOC.adapter();
         for _ in 0..pages {
             let f = alloc.allocate_frame()?;
             zero_frame(f);
             frames.push(f.start_address().as_u64());
         }
 
-        let root = active_level_4_table();
+        let root = active_level_4_table(g);
         let pdp0 = root[0].frame().ok()?;
-        let pd0 = table_of(pdp0)[0].frame().ok()?;
-        let pd0_t = table_of(pd0);
+        let pd0 = table_of(pdp0, g)[0].frame().ok()?;
+        let pd0_t = table_of(pd0, g);
         if pd0_t[0].flags().contains(PageTableFlags::HUGE_PAGE) {
             let pt_frame = alloc.allocate_frame()?;
-            let pt = table_of(pt_frame);
+            let pt = table_of(pt_frame, g);
             pt.zero();
             for i in 0..512usize {
                 let a = i as u64 * 0x1000;
@@ -98,11 +105,11 @@ pub unsafe fn install_vga_shadow(pages: usize) -> Option<&'static [u64]> {
             pd0_t[0].set_frame(pt_frame, table_flags());
         }
         let pt_frame = pd0_t[0].frame().ok()?;
-        let pt = table_of(pt_frame);
+        let pt = table_of(pt_frame, g);
         for (i, phys) in frames.iter().enumerate() {
             pt[0xB8 + i].set_addr(PhysAddr::new(*phys), shadow_leaf_flags());
         }
-        VGA_SHADOW = frames;
+        let _ = VGA_SHADOW.init(frames);
         for i in 0..pages {
             x86_64::instructions::tlb::flush(VirtAddr::new(0xB8000 + (i * 0x1000) as u64));
         }
@@ -128,25 +135,30 @@ pub struct TtyMapping {
     pub frames: alloc::vec::Vec<u64>,
 }
 
-unsafe fn user_pt_of(space: &AddressSpace) -> Option<&'static mut PageTable> {
-    let root = table_of(space.root);
+unsafe fn user_pt_of<'a>(
+    space: &AddressSpace,
+    g: &'a SyncGuard<'_>,
+) -> Option<&'a mut PageTable> {
+    let root = table_of(space.root, g);
     let pdp0 = root[0].frame().ok()?;
-    let pd0 = table_of(pdp0)[0].frame().ok()?;
-    let pd0_t = table_of(pd0);
+    let pd0 = table_of(pdp0, g)[0].frame().ok()?;
+    let pd0_t = table_of(pd0, g);
     if pd0_t[0].flags().contains(PageTableFlags::HUGE_PAGE) {
         return None;
     }
     let pt = pd0_t[0].frame().ok()?;
-    Some(table_of(pt))
+    Some(table_of(pt, g))
 }
 
 /// Выделяет задаче `space` личную VGA-тень (`pages` страниц, обнулённых) и
 /// подменяет записи pt[0] на 0xB8000... Возвращает кадры, которые надо
 /// освободить через `free_tty_buffers` (в том числе при ошибке внутри).
 pub fn map_tty_buffers(space: &AddressSpace, pages: usize) -> Option<TtyMapping> {
-    unsafe {
-        let pages = pages.max(1);
-        let mut frames: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(pages);
+    let pages = pages.max(1);
+    // Ёмкость резервируем до захвата KERNEL_LOCK: под выключенными
+    // прерываниями аллокация из кучи запрещена (см. wal.rs).
+    let mut frames: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(pages);
+    crate::sync::locked_with(|g| unsafe {
         for _ in 0..pages {
             match FRAME_ALLOC.allocate_frame() {
                 Some(f) => {
@@ -159,7 +171,7 @@ pub fn map_tty_buffers(space: &AddressSpace, pages: usize) -> Option<TtyMapping>
                 }
             }
         }
-        let pt = match user_pt_of(space) {
+        let pt = match user_pt_of(space, g) {
             Some(pt) => pt,
             None => {
                 free_frame_list(&frames);
@@ -173,7 +185,7 @@ pub fn map_tty_buffers(space: &AddressSpace, pages: usize) -> Option<TtyMapping>
             }
         }
         Some(TtyMapping { frames })
-    }
+    })
 }
 
 unsafe fn free_frame_list(frames: &[u64]) {
@@ -220,21 +232,21 @@ unsafe impl PageTableFrameMapping for PhysWindow {
     }
 }
 
-unsafe fn table_of(frame: PhysFrame) -> &'static mut PageTable {
+unsafe fn table_of<'a>(frame: PhysFrame, _g: &'a SyncGuard<'_>) -> &'a mut PageTable {
     let va = VirtAddr::new(PHYS_MEM_OFFSET + frame.start_address().as_u64());
     &mut *va.as_mut_ptr()
 }
 
-fn active_level_4_table() -> &'static mut PageTable {
+fn active_level_4_table<'a>(g: &'a SyncGuard<'_>) -> &'a mut PageTable {
     let (frame, _) = Cr3::read();
-    unsafe { table_of(frame) }
+    unsafe { table_of(frame, g) }
 }
 
 /// Проверяет, что страница `va` отображена в активном адресном пространстве
 /// и доступна из ring 3 (а для записи — ещё и writable на всех уровнях).
 /// Нужна системным вызовам: числовой проверки указателя мало, ring 3 не
 /// должен заставлять ядро писать в таблицы страниц или в память ядра.
-pub fn user_page_ok(va: u64, write: bool) -> bool {
+fn user_page_ok_g(va: u64, write: bool, g: &SyncGuard<'_>) -> bool {
     let p4_i = ((va >> 39) & 0x1FF) as usize;
     let p3_i = ((va >> 30) & 0x1FF) as usize;
     let p2_i = ((va >> 21) & 0x1FF) as usize;
@@ -245,13 +257,13 @@ pub fn user_page_ok(va: u64, write: bool) -> bool {
             && (!write || flags.contains(PageTableFlags::WRITABLE))
     }
 
-    let root = active_level_4_table();
+    let root = active_level_4_table(g);
     let e4 = &root[p4_i];
     if !allowed(e4.flags(), write) {
         return false;
     }
     let p3 = match e4.frame() {
-        Ok(f) => unsafe { table_of(f) },
+        Ok(f) => unsafe { table_of(f, g) },
         Err(_) => return false,
     };
     let e3 = &p3[p3_i];
@@ -264,7 +276,7 @@ pub fn user_page_ok(va: u64, write: bool) -> bool {
         return true;
     }
     let p2 = match e3.frame() {
-        Ok(f) => unsafe { table_of(f) },
+        Ok(f) => unsafe { table_of(f, g) },
         Err(_) => return false,
     };
     let e2 = &p2[p2_i];
@@ -278,7 +290,7 @@ pub fn user_page_ok(va: u64, write: bool) -> bool {
         return true;
     }
     let p1 = match e2.frame() {
-        Ok(f) => unsafe { table_of(f) },
+        Ok(f) => unsafe { table_of(f, g) },
         Err(_) => return false,
     };
     let e1 = &p1[p1_i];
@@ -287,6 +299,10 @@ pub fn user_page_ok(va: u64, write: bool) -> bool {
 
 /// Проверяет весь диапазон [vaddr, vaddr + len) в активном адресном
 /// пространстве. Для записи требуется WRITABLE на каждом уровне.
+pub fn user_page_ok(va: u64, write: bool) -> bool {
+    crate::sync::locked_with(|g| user_page_ok_g(va, write, g))
+}
+
 pub fn user_range_ok(vaddr: u64, len: usize, write: bool) -> bool {
     if vaddr < 0x5000 || vaddr >= PHYS_MEM_OFFSET {
         return false;
@@ -301,24 +317,29 @@ pub fn user_range_ok(vaddr: u64, len: usize, write: bool) -> bool {
     if len == 0 {
         return true;
     }
-    let mut page = vaddr & !0xFFF;
-    let last = (end - 1) & !0xFFF;
-    loop {
-        if !user_page_ok(page, write) {
-            return false;
+    crate::sync::locked_with(|g| {
+        let mut page = vaddr & !0xFFF;
+        let last = (end - 1) & !0xFFF;
+        loop {
+            if !user_page_ok_g(page, write, g) {
+                return false;
+            }
+            if page == last {
+                return true;
+            }
+            page = page.wrapping_add(0x1000);
+            if page > last {
+                return false;
+            }
         }
-        if page == last {
-            return true;
-        }
-        page = page.wrapping_add(0x1000);
-        if page > last {
-            return false;
-        }
-    }
+    })
 }
 
-fn mapper(space: &mut AddressSpace) -> MappedPageTable<'_, PhysWindow> {
-    let table = unsafe { table_of(space.root) };
+fn mapper<'a>(
+    space: &mut AddressSpace,
+    g: &'a SyncGuard<'_>,
+) -> MappedPageTable<'a, PhysWindow> {
+    let table = unsafe { table_of(space.root, g) };
     unsafe { MappedPageTable::new(table, PhysWindow) }
 }
 
@@ -329,15 +350,15 @@ fn mapper(space: &mut AddressSpace) -> MappedPageTable<'_, PhysWindow> {
 pub fn create_address_space() -> Option<AddressSpace> {
     // Атомарно против тика: три allocate_frame подряд и zero() таблиц не
     // должны перемежаться со спавном другой задачи.
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-        let alloc = &mut FRAME_ALLOC;
+    x86_64::instructions::interrupts::without_interrupts(|| crate::sync::locked_with(|g| unsafe {
+        let mut alloc = FRAME_ALLOC.adapter();
         let root_frame = alloc.allocate_frame()?;
         let pdp0_frame = alloc.allocate_frame()?;
         let pd0_frame = alloc.allocate_frame()?;
 
-        let root = table_of(root_frame);
-        let pdp0 = table_of(pdp0_frame);
-        let pd0 = table_of(pd0_frame);
+        let root = table_of(root_frame, g);
+        let pdp0 = table_of(pdp0_frame, g);
+        let pd0 = table_of(pd0_frame, g);
         root.zero();
         pdp0.zero();
         pd0.zero();
@@ -355,7 +376,7 @@ pub fn create_address_space() -> Option<AddressSpace> {
         let shadow = vga_shadow();
         if !shadow.is_empty() {
             let pt_frame = alloc.allocate_frame()?;
-            let pt = table_of(pt_frame);
+            let pt = table_of(pt_frame, g);
             pt.zero();
             for i in 0..512usize {
                 let a = i as u64 * 0x1000;
@@ -381,7 +402,7 @@ pub fn create_address_space() -> Option<AddressSpace> {
         root[0].set_frame(pdp0_frame, table_flags());
 
         // Mirror kernel + heap high-half entries from the active tables.
-        let active = active_level_4_table();
+        let active = active_level_4_table(g);
         for i in 256..512 {
             let e = active[i].clone();
             root[i].set_addr(e.addr(), e.flags());
@@ -391,21 +412,21 @@ pub fn create_address_space() -> Option<AddressSpace> {
             root: root_frame,
             mmap_next: USER_MMAP_BASE,
         })
-    })
+    }))
 }
 
 // Releases every frame owned by the space: the pml4[0] subtree (page tables
 // plus all mapped data pages, skipping the shared identity huge pages) and the
 // root table frame. Kernel high-half frames are shared and never freed here.
 pub fn destroy_address_space(space: &mut AddressSpace) {
-    unsafe {
-        let alloc = &mut FRAME_ALLOC;
-        let root = table_of(space.root);
+    crate::sync::locked_with(|g| unsafe {
+        let alloc = &FRAME_ALLOC;
+        let root = table_of(space.root, g);
 
         if let Some(pdp0) = root[0].frame().ok() {
-            let pdp0_t = table_of(pdp0);
+            let pdp0_t = table_of(pdp0, g);
             if let Some(pd) = pdp0_t[0].frame().ok() {
-                let pd_t = table_of(pd);
+                let pd_t = table_of(pd, g);
                 for i in 0..512 {
                     let e = pd_t[i].clone();
                     if !e.flags().contains(PageTableFlags::PRESENT) {
@@ -424,7 +445,7 @@ pub fn destroy_address_space(space: &mut AddressSpace) {
                         continue;
                     }
                     if let Some(pt) = e.frame().ok() {
-                        let pt_t = table_of(pt);
+                        let pt_t = table_of(pt, g);
                         for j in 0..512 {
                             let fe = pt_t[j].clone();
                             if fe.flags().contains(PageTableFlags::PRESENT) {
@@ -443,27 +464,27 @@ pub fn destroy_address_space(space: &mut AddressSpace) {
 
         root.zero();
         alloc.deallocate_frame(space.root);
-    }
+    })
 }
 
 // Fork-style deep copy: identity huge pages are shared by reference, every
 // mapped 4 KiB user page is copied into a fresh frame so the child gets its
 // own writable snapshot.
 pub fn copy_address_space(src: &AddressSpace) -> Option<AddressSpace> {
-    unsafe {
-        let alloc = &mut FRAME_ALLOC;
-        let src_root = table_of(src.root);
+    crate::sync::locked_with(|g| unsafe {
+        let alloc = &FRAME_ALLOC;
+        let src_root = table_of(src.root, g);
 
         let mut dst = create_address_space()?;
-        let dst_root = table_of(dst.root);
+        let dst_root = table_of(dst.root, g);
 
         let src_pdp0 = src_root[0].frame().ok()?;
         let dst_pdp0 = dst_root[0].frame().ok()?;
-        let src_pd = table_of(src_pdp0)[0].frame().ok()?;
-        let dst_pd = table_of(dst_pdp0)[0].frame().ok()?;
+        let src_pd = table_of(src_pdp0, g)[0].frame().ok()?;
+        let dst_pd = table_of(dst_pdp0, g)[0].frame().ok()?;
 
-        let src_pd_t = table_of(src_pd);
-        let dst_pd_t = table_of(dst_pd);
+        let src_pd_t = table_of(src_pd, g);
+        let dst_pd_t = table_of(dst_pd, g);
 
         for pd_idx in 0..512 {
             let s_pd_e = src_pd_t[pd_idx].clone();
@@ -480,8 +501,8 @@ pub fn copy_address_space(src: &AddressSpace) -> Option<AddressSpace> {
                 // которую уже выделил create_address_space.
                 let src_pt = s_pd_e.frame().ok()?;
                 let dst_pt = dst_pd_t[0].frame().ok()?;
-                let st = table_of(src_pt);
-                let dt = table_of(dst_pt);
+                let st = table_of(src_pt, g);
+                let dt = table_of(dst_pt, g);
                 for j in 0..512 {
                     dt[j] = st[j].clone();
                 }
@@ -489,8 +510,8 @@ pub fn copy_address_space(src: &AddressSpace) -> Option<AddressSpace> {
             }
             let src_pt = s_pd_e.frame().ok()?;
             let dst_pt = alloc.allocate_frame()?;
-            let src_pt_t = table_of(src_pt);
-            let dst_pt_t = table_of(dst_pt);
+            let src_pt_t = table_of(src_pt, g);
+            let dst_pt_t = table_of(dst_pt, g);
             dst_pt_t.zero();
             for pt_idx in 0..512 {
                 let s_pt_e = src_pt_t[pt_idx].clone();
@@ -507,7 +528,7 @@ pub fn copy_address_space(src: &AddressSpace) -> Option<AddressSpace> {
 
         dst.mmap_next = src.mmap_next;
         Some(dst)
-    }
+    })
 }
 
 unsafe fn copy_frame(src: PhysFrame, dst: PhysFrame) {
@@ -576,64 +597,82 @@ pub unsafe fn map_phys_user(phys: u64, len: u64) -> Option<u64> {
 /// Вызывать только до создания адресных пространств задач или понимать, что
 /// запись появится в общей таблице верхней половины и станет видна всем.
 pub unsafe fn map_user_phys_at(phys: u64, virt: u64, len: u64) -> Option<()> {
-    let end = virt.checked_add(len)?;
-    let mut pt = OffsetPageTable::new(active_level_4_table(), VirtAddr::new(PHYS_MEM_OFFSET));
-    let mut off = 0u64;
-    while virt + off < end {
-        let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(virt + off)).ok()?;
-        let frame = PhysFrame::containing_address(PhysAddr::new(phys + off));
-        match OffsetPageTable::map_to(
-            &mut pt,
-            page,
-            frame,
-            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
-            &mut FRAME_ALLOC,
-        ) {
-            Ok(tlb) => tlb.flush(),
-            Err(_) => return None,
+    crate::sync::locked_with(|g| {
+        let end = virt.checked_add(len)?;
+        let mut pt = OffsetPageTable::new(active_level_4_table(g), VirtAddr::new(PHYS_MEM_OFFSET));
+        let mut off = 0u64;
+        while virt + off < end {
+            let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(virt + off)).ok()?;
+            let frame = PhysFrame::containing_address(PhysAddr::new(phys + off));
+            match OffsetPageTable::map_to(
+                &mut pt,
+                page,
+                frame,
+                PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+                &mut FRAME_ALLOC.adapter(),
+            ) {
+                Ok(tlb) => tlb.flush(),
+                Err(_) => return None,
+            }
+            off += 0x1000;
         }
-        off += 0x1000;
-    }
-    Some(())
+        Some(())
+    })
 }
 
 unsafe fn map_phys_flags(phys: u64, len: u64, flags: PageTableFlags) -> Option<u64> {
-    let end = phys.checked_add(len)?;
-    if end > KERNEL_MMIO_SIZE {
-        dmap(&alloc::format!("mmio out of window: phys={:x} len={:x}", phys, len));
-        return None;
-    }
-    let mut pt = OffsetPageTable::new(active_level_4_table(), VirtAddr::new(PHYS_MEM_OFFSET));
-    let mut addr = phys & !0xFFF;
-    while addr < end {
-        // Адреса в нашем окне до этого ничем не заняты: отображаем без проверки.
-        let virt = VirtAddr::new(KERNEL_MMIO_BASE + addr);
-        let page: Page<Size4KiB> = match Page::from_start_address(virt) {
-            Ok(p) => p,
-            Err(_) => return None,
-        };
-        let frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(PhysAddr::new(addr));
-        if let Err(e) = OffsetPageTable::map_to(&mut pt, page, frame, flags, &mut FRAME_ALLOC) {
-            dmap(&alloc::format!(
-                "mmio map phys={:x} free={} err={}",
-                addr,
-                FRAME_ALLOC.free_count(),
-                match e {
-                    MapToError::FrameAllocationFailed => "no-frame",
-                    MapToError::ParentEntryHugePage => "huge-page",
-                    MapToError::PageAlreadyMapped(_) => "already-mapped",
-                }
-            ));
+    crate::sync::locked_with(|g| {
+        let end = phys.checked_add(len)?;
+        if end > KERNEL_MMIO_SIZE {
+            dmap_u64("mmio out of window: phys=", phys, " len=", len);
             return None;
         }
-        addr += 0x1000;
-    }
-    Some(KERNEL_MMIO_BASE + phys)
+        let mut pt = OffsetPageTable::new(active_level_4_table(g), VirtAddr::new(PHYS_MEM_OFFSET));
+        let mut addr = phys & !0xFFF;
+        while addr < end {
+            // Адреса в нашем окне до этого ничем не заняты: отображаем без проверки.
+            let virt = VirtAddr::new(KERNEL_MMIO_BASE + addr);
+            let page: Page<Size4KiB> = match Page::from_start_address(virt) {
+                Ok(p) => p,
+                Err(_) => return None,
+            };
+            let frame: PhysFrame<Size4KiB> = PhysFrame::containing_address(PhysAddr::new(addr));
+            match OffsetPageTable::map_to(&mut pt, page, frame, flags, &mut FRAME_ALLOC.adapter()) {
+                Ok(tlb) => tlb.flush(),
+                Err(MapToError::PageAlreadyMapped(_)) => {} // та же phys-страница уже в окне
+                Err(e) => {
+                    dmap_u64(
+                        "mmio map phys=",
+                        addr,
+                        " free=",
+                        FRAME_ALLOC.free_count() as u64,
+                    );
+                    dmap(match e {
+                        MapToError::FrameAllocationFailed => " err=no-frame\n",
+                        MapToError::ParentEntryHugePage => " err=huge-page\n",
+                        MapToError::PageAlreadyMapped(_) => " err=already-mapped\n",
+                    });
+                    return None;
+                }
+            }
+            addr += 0x1000;
+        }
+        Some(KERNEL_MMIO_BASE + phys)
+    })
 }
 
 fn dmap(msg: &str) {
     crate::vga::serial_write_atomic("[P] ");
     crate::vga::serial_write_atomic(msg);
+    crate::vga::serial_putchar(b'\n');
+}
+
+fn dmap_u64(prefix: &str, a: u64, mid: &str, b: u64) {
+    crate::vga::serial_write_atomic("[P] ");
+    crate::vga::serial_write_atomic(prefix);
+    crate::vga::serial_u64(a);
+    crate::vga::serial_write_atomic(mid);
+    crate::vga::serial_u64(b);
     crate::vga::serial_putchar(b'\n');
 }
 
@@ -647,13 +686,15 @@ pub fn map_page(
     if va < USER_START || va >= USER_END {
         return Err(SpaceError::OutOfRange);
     }
-    let mut m = mapper(space);
-    unsafe {
-        m.map_to(page, frame, flags, &mut FRAME_ALLOC)
-            .map_err(|_| SpaceError::MapError)?
-            .flush();
-    }
-    Ok(())
+    crate::sync::locked_with(|g| {
+        let mut m = mapper(space, g);
+        unsafe {
+            m.map_to(page, frame, flags, &mut FRAME_ALLOC.adapter())
+                .map_err(|_| SpaceError::MapError)?
+                .flush();
+        }
+        Ok(())
+    })
 }
 
 /// Отображает `pages` свежих обнулённых user-страниц в область mmap задачи.
@@ -733,14 +774,16 @@ pub fn unmap_page(space: &mut AddressSpace, page: Page<Size4KiB>) -> Result<(), 
     if va < USER_START || va >= USER_END {
         return Err(SpaceError::OutOfRange);
     }
-    let mut m = mapper(space);
-    unsafe {
-        if let Ok((frame, flush)) = m.unmap(page) {
-            flush.flush();
-            FRAME_ALLOC.deallocate_frame(frame);
+    crate::sync::locked_with(|g| {
+        let mut m = mapper(space, g);
+        unsafe {
+            if let Ok((frame, flush)) = m.unmap(page) {
+                flush.flush();
+                FRAME_ALLOC.deallocate_frame(frame);
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn user_flags() -> PageTableFlags {
@@ -873,15 +916,17 @@ fn strings_offsets(argv: &[&str], i: usize) -> u64 {
 
 #[allow(dead_code)]
 pub fn translate(space: &mut AddressSpace, addr: VirtAddr) -> Option<PhysAddr> {
-    let m = mapper(space);
-    m.translate_addr(addr)
+    crate::sync::locked_with(|g| {
+        let m = mapper(space, g);
+        m.translate_addr(addr)
+    })
 }
 
 pub fn translate_addr(space: &AddressSpace, addr: VirtAddr) -> Option<PhysAddr> {
-    unsafe {
-        let m = MappedPageTable::new(&mut *table_of(space.root), PhysWindow);
+    crate::sync::locked_with(|g| unsafe {
+        let m = MappedPageTable::new(table_of(space.root, g), PhysWindow);
         m.translate_addr(addr)
-    }
+    })
 }
 
 pub fn switch_to(space: &AddressSpace) {

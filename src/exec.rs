@@ -214,16 +214,14 @@ fn launch_user_ex(
 /// берут реентерабельный VFS_LOCK на короткую операцию.
 /// Код возврата последней запущенной программы (слот EXIT_CODE). Значим
 /// сразу после `run_program`: следующий запуск его перезапишет.
-static mut LAST_EXIT: i32 = 0;
+static LAST_EXIT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
 pub fn last_exit_code() -> i32 {
-    crate::sync::locked(|| unsafe { LAST_EXIT })
+    LAST_EXIT.load(core::sync::atomic::Ordering::SeqCst)
 }
 
 fn set_last_exit(code: i32) {
-    crate::sync::locked(|| unsafe {
-        LAST_EXIT = code;
-    });
+    LAST_EXIT.store(code, core::sync::atomic::Ordering::SeqCst);
 }
 
 const UI_SHARED: usize = 0x8500;

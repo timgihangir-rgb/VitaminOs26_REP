@@ -57,7 +57,8 @@
 //! синхронной отрисовки от шелла не достать.
 
 use crate::paging;
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::Once;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Текстовый буфер VGA. В текстовом, и в графическом режиме это одна и та
 /// же физическая область: писать в неё можно всегда, и модуль её читает.
@@ -142,28 +143,37 @@ struct Fb {
     /// нём (это обычные записи в память) и оттуда уходят в кадр крупными
     /// кусками: прямые записи каждого пикселя в LFB дороже всего остального.
     rowbuf: *mut u32,
+    /// Сколько ячеек влезает в бюджет кеша и сколько пикселей занимает одна.
+    /// 0 — кеш выключен.
+    cell_entries: usize,
+    cell_stride: usize,
 }
 
-static mut FB: Option<Fb> = None;
+/// Указатели в `Fb` ведут на фиксированные MMIO/кучу, а не на поток-владелец;
+/// после `init` структура не меняется.
+unsafe impl Send for Fb {}
 
-/// Последнее отрисованное содержимое текстового буфера и позиция курсора.
-/// Последнее отрисованное содержимое текстового буфера и позиция курсора.
-static mut LAST: [u8; TEXT_BYTES] = [0; TEXT_BYTES];
-static mut LAST_CURSOR: (usize, usize) = (usize::MAX, usize::MAX);
+static FB: Once<Fb> = Once::new();
+
+/// Позиция последнего нарисованного курсора, упакованная (row << 32 | col).
+static LAST_CURSOR: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Первый `flush` обязан перерисовать ВСЁ: до него содержимое кадра — мусор
-/// видеопамяти, а `LAST` ещё не с чем сравнивать. Флаг снимается после
-/// первого прохода, дальше работает обычное сравнение.
-static mut NEED_FULL: bool = true;
+/// видеопамяти, а `LAST` ещё не с чем сравнивать.
+static NEED_FULL: AtomicBool = AtomicBool::new(true);
 
 /// Готовые цвета всех 256 атрибутов, посчитанные один раз в `init`.
 /// Растеризатору остаётся только два чтения массива на ячейку вместо
 /// вызова `palette` + `pack` с тремя делениями на каждую.
 /// Индекс — байт атрибута; отдельно лежит инвертированная пара для курсора.
-static mut ATTR_FG: [u32; 256] = [0; 256];
-static mut ATTR_BG: [u32; 256] = [0; 256];
-static mut ATTR_FG_INV: [u32; 256] = [0; 256];
-static mut ATTR_BG_INV: [u32; 256] = [0; 256];
+struct AttrColors {
+    fg: [u32; 256],
+    bg: [u32; 256],
+    fg_inv: [u32; 256],
+    bg_inv: [u32; 256],
+}
+
+static ATTRS: Once<AttrColors> = Once::new();
 
 /// Кто сейчас рисует. `flush()` вызывается и из `Writer` (контекст шелла), и
 /// из задачи-композитора, поэтому нужен арбитраж. Блокировки нет и быть не
@@ -196,12 +206,27 @@ static RENDERING: AtomicBool = AtomicBool::new(false);
 const CELL_CACHE_U32: usize = 64 * 1024;
 #[repr(C, align(16))]
 struct CellCache([u32; CELL_CACHE_U32]);
-static mut CELL_CACHE: CellCache = CellCache([0; CELL_CACHE_U32]);
-static mut CELL_KEYS: [u32; 1024] = [0; 1024];
-/// Сколько ячеек влезает в бюджет и сколько пикселей занимает одна.
-/// 0 — кеш выключен.
-static mut CELL_ENTRIES: usize = 0;
-static mut CELL_STRIDE: usize = 0;
+
+/// Изменяемое состояние отрисовщика. Доступ только у владельца `RENDERING`,
+/// поэтому отдельный спинлок не гасит прерывания на время кадра.
+struct RenderState {
+    /// Последнее отрисованное содержимое текстового буфера.
+    last: [u8; TEXT_BYTES],
+    cell_cache: CellCache,
+    cell_keys: [u32; 1024],
+}
+
+impl RenderState {
+    const fn new() -> RenderState {
+        RenderState {
+            last: [0; TEXT_BYTES],
+            cell_cache: CellCache([0; CELL_CACHE_U32]),
+            cell_keys: [0; 1024],
+        }
+    }
+}
+
+static RENDER_STATE: spinning_top::Spinlock<RenderState> = spinning_top::Spinlock::new(RenderState::new());
 
 /// Палитра EGA/CGA: 16 цветов атрибута текстового режима.
 static PALETTE: [(u8, u8, u8); 16] = [
@@ -434,13 +459,25 @@ pub fn init(raw: RawFb) -> bool {
 
     // Буфер строки живёт в куче: в bss места впритык (ядро грузится на 2 МиБ,
     // а trampoline отображает первые 4 МиБ).
-    let rowbuf: &'static mut [u32] = alloc::boxed::Box::leak(
+    let rowbuf = alloc::boxed::Box::into_raw(
         alloc::vec![0u32; cols * CELL_W * MAX_SCALE].into_boxed_slice(),
-    );
+    ) as *mut u32;
+
+    // Бюджет кеша ячеек: столько ячеек в него влезает, сколько помещается
+    // при текущем масштабе. При очень крупном масштабе ячейка не помещается
+    // даже одна — тогда кеш выключается целиком и работает прямой путь.
+    let cell_px = CELL_W * scale as usize * CELL_H * scale as usize;
+    let mut entries = CELL_CACHE_U32 / cell_px.max(4);
+    if entries > 1024 {
+        entries = 1024;
+    }
+    if entries < 16 {
+        entries = 0;
+    }
 
     let fb = Fb {
         addr: va as *mut u8,
-        rowbuf: rowbuf.as_mut_ptr(),
+        rowbuf,
         pitch: raw.pitch,
         width: raw.width,
         height: raw.height,
@@ -457,50 +494,41 @@ pub fn init(raw: RawFb) -> bool {
         off_y,
         cols,
         rows,
+        cell_entries: entries,
+        cell_stride: cell_px,
     };
 
+    // Таблица цветов всех 256 атрибутов - один раз, а не на каждую ячейку
+    // каждой строки при каждой отрисовке.
+    let mut attrs = AttrColors {
+        fg: [0; 256],
+        bg: [0; 256],
+        fg_inv: [0; 256],
+        bg_inv: [0; 256],
+    };
+    for a in 0..256usize {
+        let attr = a as u8;
+        let (fr, fg, fb_) = palette(attr & 0x0F);
+        let (br, bg, bb) = palette((attr >> 4) & 0x07);
+        attrs.fg[a] = unsafe { pack(&fb, fr, fg, fb_) };
+        attrs.bg[a] = unsafe { pack(&fb, br, bg, bb) };
+        attrs.fg_inv[a] = attrs.bg[a];
+        attrs.bg_inv[a] = attrs.fg[a];
+    }
+    let _ = ATTRS.init(attrs);
+    let _ = FB.init(fb);
     unsafe {
-        // Таблица цветов всех 256 атрибутов - один раз, а не на каждую ячейку
-        // каждой строки при каждой отрисовке.
-        for a in 0..256usize {
-            let attr = a as u8;
-            let (fr, fg, fb_) = palette(attr & 0x0F);
-            let (br, bg, bb) = palette((attr >> 4) & 0x07);
-            ATTR_FG[a] = pack(&fb, fr, fg, fb_);
-            ATTR_BG[a] = pack(&fb, br, bg, bb);
-            ATTR_FG_INV[a] = ATTR_BG[a];
-            ATTR_BG_INV[a] = ATTR_FG[a];
-        }
-
-        FB = Some(fb);
-        // Бюджет кеша ячеек: столько ячеек в него влезает, сколько помещается
-        // при текущем масштабе. При очень крупном масштабе ячейка не помещается
-        // даже одна — тогда кеш выключается целиком и работает прямой путь.
-        let cell_px = CELL_W * fb.scale_x as usize * CELL_H * fb.scale_y as usize;
-        let mut entries = CELL_CACHE_U32 / cell_px.max(4);
-        if entries > 1024 {
-            entries = 1024;
-        }
-        if entries < 16 {
-            entries = 0;
-        }
-        CELL_ENTRIES = entries;
-        CELL_STRIDE = cell_px;
-        for k in CELL_KEYS.iter_mut() {
-            *k = 0;
-        }
         // Первичная заливка: старый мусор видеопамяти не должен мелькать.
         clear(fb);
-        // И первый проход обязан перерисовать все строки целиком.
-        NEED_FULL = true;
-        LAST = [0; TEXT_BYTES];
-        LAST_CURSOR = (usize::MAX, usize::MAX);
     }
+    // И первый проход обязан перерисовать все строки целиком.
+    NEED_FULL.store(true, Ordering::Release);
+    LAST_CURSOR.store(u64::MAX, Ordering::Release);
     true
 }
 
 pub fn active() -> bool {
-    unsafe { FB.is_some() }
+    FB.is_ready()
 }
 
 // ─── Графический режим для desktop-оболочки ─────────────────────────────────
@@ -522,16 +550,14 @@ pub fn gfx_owned() -> bool {
 pub fn set_gfx_owned(on: bool) {
     GFX_OWNED.store(on, Ordering::Relaxed);
     if !on {
-        unsafe {
-            NEED_FULL = true;
-            LAST_CURSOR = (usize::MAX, usize::MAX);
-        }
+        NEED_FULL.store(true, Ordering::Release);
+        LAST_CURSOR.store(u64::MAX, Ordering::Release);
     }
 }
 
 /// ARGB (0xAARRGGBB) -> родной формат пикселя кадрового буфера.
 unsafe fn argb(c: u32) -> u32 {
-    match &FB {
+    match FB.get_ref() {
         Some(f) => pack(
             f,
             ((c >> 16) & 0xFF) as u8,
@@ -545,7 +571,7 @@ unsafe fn argb(c: u32) -> u32 {
 /// Один пиксель в кадр (только когда графический режим активен).
 pub fn gfx_pixel(x: u32, y: u32, c: u32) {
     unsafe {
-        if let Some(f) = &FB {
+        if let Some(f) = FB.get_ref() {
             put_px(f, x, y, argb(c));
         }
     }
@@ -554,7 +580,7 @@ pub fn gfx_pixel(x: u32, y: u32, c: u32) {
 /// Залить прямоугольник цветом ARGB.
 pub fn gfx_rect(x: u32, y: u32, w: u32, h: u32, c: u32) {
     unsafe {
-        let Some(f) = &FB else { return };
+        let Some(f) = FB.get_ref() else { return };
         let v = argb(c);
         let x1 = x.saturating_add(w).min(f.width);
         let y1 = y.saturating_add(h).min(f.height);
@@ -569,7 +595,7 @@ pub fn gfx_rect(x: u32, y: u32, w: u32, h: u32, c: u32) {
 /// Залить весь кадр цветом ARGB.
 pub fn gfx_clear(c: u32) {
     unsafe {
-        let Some(f) = &FB else { return };
+        let Some(f) = FB.get_ref() else { return };
         let v = argb(c);
         for y in 0..f.height {
             for x in 0..f.width {
@@ -582,7 +608,7 @@ pub fn gfx_clear(c: u32) {
 /// Глиф 8x16 из встроенного шрифта в точке (x, y).
 pub fn gfx_text(x: u32, y: u32, ch: u8, fg: u32, bg: u32) {
     unsafe {
-        let Some(_f) = &FB else { return };
+        let Some(_f) = FB.get_ref() else { return };
         let fg = argb(fg);
         let bg = argb(bg);
         for gy in 0..16u32 {
@@ -600,23 +626,21 @@ pub fn gfx_text(x: u32, y: u32, ch: u8, fg: u32, bg: u32) {
 /// `(0, 0, 0, 0, false)` — линейного кадрового буфера нет, система в
 /// текстовом режиме 80x30.
 pub fn info() -> (u32, u32, u8, u8, bool) {
-    unsafe {
-        match &FB {
-            Some(f) => (
-                f.width,
-                f.height,
-                f.bpp,
-                f.scale_x.max(1) as u8,
-                true,
-            ),
-            None => (0, 0, 0, 0, false),
-        }
+    match FB.get_ref() {
+        Some(f) => (
+            f.width,
+            f.height,
+            f.bpp,
+            f.scale_x.max(1) as u8,
+            true,
+        ),
+        None => (0, 0, 0, 0, false),
     }
 }
 
 /// Виртуальный адрес кадра в окне MMIO (доступен и ring 3, см. map_phys_user).
 pub fn fb_va() -> u64 {
-    unsafe { FB.as_ref().map_or(0, |f| f.addr as u64) }
+    FB.get_ref().map_or(0, |f| f.addr as u64)
 }
 
 /// Адрес встроенного шрифта 8x16 для клиентских программ.
@@ -626,11 +650,9 @@ pub fn font_ptr() -> u64 {
 
 /// Геометрия кадра для клиентов: (ширина, высота, pitch, bpp).
 pub fn fb_geometry() -> (u32, u32, u32, u32) {
-    unsafe {
-        match &FB {
-            Some(f) => (f.width, f.height, f.pitch, f.bpp as u32),
-            None => (0, 0, 0, 0),
-        }
+    match FB.get_ref() {
+        Some(f) => (f.width, f.height, f.pitch, f.bpp as u32),
+        None => (0, 0, 0, 0),
     }
 }
 
@@ -767,8 +789,15 @@ unsafe fn copy_row(dst: *mut u8, src: *const u32, n: usize) {
 /// признак курсора), поэтому попадание в кеш всегда даёт ровно ту же картинку,
 /// что и прямая растеризация. None — кеш выключен.
 #[inline(always)]
-unsafe fn cell_block(fb: &Fb, key: u32, ch: u8, fg: u32, bg: u32) -> Option<*const u32> {
-    let entries = CELL_ENTRIES;
+unsafe fn cell_block(
+    fb: &Fb,
+    state: &mut RenderState,
+    key: u32,
+    ch: u8,
+    fg: u32,
+    bg: u32,
+) -> Option<*const u32> {
+    let entries = fb.cell_entries;
     if entries == 0 {
         return None;
     }
@@ -776,8 +805,8 @@ unsafe fn cell_block(fb: &Fb, key: u32, ch: u8, fg: u32, bg: u32) -> Option<*con
     // нужно отдельно тратить байт на признак заполненности.
     let want = key.wrapping_add(1);
     let idx = ((key as usize).wrapping_mul(0x9E37_79B1)) % entries;
-    let base = CELL_CACHE.0.as_mut_ptr().add(idx * CELL_STRIDE);
-    if CELL_KEYS[idx] == want {
+    let base = state.cell_cache.0.as_mut_ptr().add(idx * fb.cell_stride);
+    if state.cell_keys[idx] == want {
         return Some(base);
     }
 
@@ -806,7 +835,7 @@ unsafe fn cell_block(fb: &Fb, key: u32, ch: u8, fg: u32, bg: u32) -> Option<*con
             p = p.add(row_px);
         }
     }
-    CELL_KEYS[idx] = want;
+    state.cell_keys[idx] = want;
     Some(base)
 }
 
@@ -922,7 +951,13 @@ unsafe fn blit_cell(fb: &Fb, x0: u32, y0: u32, blk: *const u32, row_px: usize) {
 /// Растеризует диапазон ячеек строки через кеш готовых блоков. Ключ кеша —
 /// символ и атрибут, поэтому строка рисуется тем же кодом, что и раньше,
 /// просто повторяющиеся ячейки не растеризуются заново.
-unsafe fn render_text_row_cached(fb: &Fb, row: usize, first: usize, last: usize) {
+unsafe fn render_text_row_cached(
+    fb: &Fb,
+    state: &mut RenderState,
+    row: usize,
+    first: usize,
+    last: usize,
+) {
     if first > last || row >= fb.rows {
         return;
     }
@@ -941,28 +976,35 @@ unsafe fn render_text_row_cached(fb: &Fb, row: usize, first: usize, last: usize)
     }
     let last = last.min(first + vis_cells - 1);
 
+    let attrs = ATTRS.get_ref().unwrap();
     for col in first..=last {
         let off = (row * fb.cols + col) * 2;
         let c = core::ptr::read_volatile(TEXT_BASE.add(off));
         let attr = core::ptr::read_volatile(TEXT_BASE.add(off + 1));
-        LAST[off] = c;
-        LAST[off + 1] = attr;
+        state.last[off] = c;
+        state.last[off + 1] = attr;
         let key = c as u32 | (attr as u32) << 8;
-        match cell_block(fb, key, c, ATTR_FG[attr as usize], ATTR_BG[attr as usize]) {
+        match cell_block(fb, state, key, c, attrs.fg[attr as usize], attrs.bg[attr as usize]) {
             Some(blk) => blit_cell(fb, fb.off_x + col as u32 * cell_px, y0, blk, CELL_W * scale_x),
             // Кеш выключен (крупный масштаб) — медленный, но верный путь.
-            None => render_text_row(fb, row, col, col),
+            None => render_text_row(fb, state, row, col, col),
         }
     }
 }
 
 /// Выбор пути отрисовки строки. 32-битный кадр с включённым кешем — обычный
 /// случай (VBE), остальное уходит на общий код.
-unsafe fn render_text_row_fast(fb: &Fb, row: usize, first: usize, last: usize) {
-    if fb.bpp == 32 && CELL_ENTRIES > 0 {
-        render_text_row_cached(fb, row, first, last);
+unsafe fn render_text_row_fast(
+    fb: &Fb,
+    state: &mut RenderState,
+    row: usize,
+    first: usize,
+    last: usize,
+) {
+    if fb.bpp == 32 && fb.cell_entries > 0 {
+        render_text_row_cached(fb, state, row, first, last);
     } else {
-        render_text_row(fb, row, first, last);
+        render_text_row(fb, state, row, first, last);
     }
 }
 
@@ -1003,10 +1045,10 @@ fn palette(i: u8) -> (u8, u8, u8) {
 /// жег CPU 100 раз в секунду. Поиск границ изменения нужен только строке,
 /// которая действительно отличается, а таких единицы.
 #[inline(always)]
-unsafe fn row_changed(fb: &Fb, row: usize) -> bool {
+unsafe fn row_changed(fb: &Fb, state: &RenderState, row: usize) -> bool {
     let base = row * fb.cols * 2;
     let t = TEXT_BASE.add(base) as *const u64;
-    let l = LAST.as_ptr().add(base) as *const u64;
+    let l = state.last.as_ptr().add(base) as *const u64;
     let words = fb.cols * 2 / 8;
     for w in 0..words {
         if core::ptr::read_volatile(t.add(w)) != *l.add(w) {
@@ -1017,11 +1059,12 @@ unsafe fn row_changed(fb: &Fb, row: usize) -> bool {
 }
 
 unsafe fn render_dirty() {
-    let fb = match FB {
-        Some(f) => f,
+    let fb = match FB.get_ref() {
+        Some(f) => *f,
         None => return,
     };
-    let full = NEED_FULL;
+    let mut state = RENDER_STATE.lock();
+    let full = NEED_FULL.swap(false, Ordering::AcqRel);
 
     for row in 0..fb.rows {
         let base = row * fb.cols * 2;
@@ -1031,7 +1074,7 @@ unsafe fn render_dirty() {
         let (first, last) = if full {
             (0usize, fb.cols - 1)
         } else {
-            if !row_changed(&fb, row) {
+            if !row_changed(&fb, &state, row) {
                 continue;
             }
             let mut first = fb.cols;
@@ -1040,7 +1083,7 @@ unsafe fn render_dirty() {
                 let i = col * 2;
                 let ch = core::ptr::read_volatile(TEXT_BASE.add(base + i));
                 let at = core::ptr::read_volatile(TEXT_BASE.add(base + i + 1));
-                if LAST[base + i] != ch || LAST[base + i + 1] != at {
+                if state.last[base + i] != ch || state.last[base + i + 1] != at {
                     if col < first {
                         first = col;
                     }
@@ -1054,22 +1097,26 @@ unsafe fn render_dirty() {
         }
         // LAST обновляется внутри render_text_row, из того же снимка
         // текста, который попал в кадр.
-        render_text_row_fast(&fb, row, first, last);
+        render_text_row_fast(&fb, &mut state, row, first, last);
     }
-    NEED_FULL = false;
 
     // Курсор: стираем старую позицию, рисуем новую. Не мигает - так надёжнее
     // для тестов (состояние детерминировано).
     let (cur_r, cur_c) = crate::vga::hw_cursor_pos();
-    if LAST_CURSOR != (cur_r, cur_c) {
-        let (or, oc) = LAST_CURSOR;
-        if or < fb.rows && oc < fb.cols {
-            render_cell(&fb, or, oc, false);
+    let cur_packed = ((cur_r as u64) << 32) | cur_c as u64;
+    let old_packed = LAST_CURSOR.load(Ordering::Acquire);
+    if old_packed != cur_packed {
+        if old_packed != u64::MAX {
+            let or = (old_packed >> 32) as usize;
+            let oc = (old_packed & 0xFFFF_FFFF) as usize;
+            if or < fb.rows && oc < fb.cols {
+                render_cell(&fb, &mut state, or, oc, false);
+            }
         }
-        LAST_CURSOR = (cur_r, cur_c);
+        LAST_CURSOR.store(cur_packed, Ordering::Release);
     }
     if cur_r < fb.rows && cur_c < fb.cols {
-        render_cell(&fb, cur_r, cur_c, true);
+        render_cell(&fb, &mut state, cur_r, cur_c, true);
     }
 }
 
@@ -1081,7 +1128,13 @@ unsafe fn render_dirty() {
 ///  * в кадр идёт одна крупная запись на строку глифа вместо мелких по две
 ///    пикселя - в кадре это самая дорогая операция;
 ///  * `LAST` обновляется здесь же, из того же снимка текста, что попал в кадр.
-unsafe fn render_text_row(fb: &Fb, row: usize, first: usize, last: usize) {
+unsafe fn render_text_row(
+    fb: &Fb,
+    state: &mut RenderState,
+    row: usize,
+    first: usize,
+    last: usize,
+) {
     if first > last || row >= fb.rows {
         return;
     }
@@ -1108,6 +1161,7 @@ unsafe fn render_text_row(fb: &Fb, row: usize, first: usize, last: usize) {
     let buf = fb.rowbuf;
 
     // Символы и цвета читаем один раз на строку.
+    let attrs = ATTRS.get_ref().unwrap();
     let mut fg = [0u32; MAX_COLS];
     let mut bg = [0u32; MAX_COLS];
     let mut ch = [0u8; MAX_COLS];
@@ -1118,10 +1172,10 @@ unsafe fn render_text_row(fb: &Fb, row: usize, first: usize, last: usize) {
         // LAST обновляем здесь же: обновлять его отдельно, после отрисовки
         // всей строки, нельзя - за это время шелл успевает дописать новые
         // символы, и они будут помечены «уже нарисованными», то есть пропадут.
-        LAST[off] = ch[col - first];
-        LAST[off + 1] = attr;
-        fg[col - first] = ATTR_FG[attr as usize];
-        bg[col - first] = ATTR_BG[attr as usize];
+        state.last[off] = ch[col - first];
+        state.last[off + 1] = attr;
+        fg[col - first] = attrs.fg[attr as usize];
+        bg[col - first] = attrs.bg[attr as usize];
     }
 
     for gy in 0..CELL_H {
@@ -1158,17 +1212,18 @@ unsafe fn render_text_row(fb: &Fb, row: usize, first: usize, last: usize) {
 }
 
 /// Рисует одну текстовую ячейку. `cursor` инвертирует цвета (курсор).
-unsafe fn render_cell(fb: &Fb, row: usize, col: usize, cursor: bool) {
+unsafe fn render_cell(fb: &Fb, state: &mut RenderState, row: usize, col: usize, cursor: bool) {
     if row >= fb.rows || col >= fb.cols {
         return;
     }
     let off = (row * fb.cols + col) * 2;
     let ch = core::ptr::read_volatile(TEXT_BASE.add(off));
     let attr = core::ptr::read_volatile(TEXT_BASE.add(off + 1));
+    let attrs = ATTRS.get_ref().unwrap();
     let (fg_v, bg_v) = if cursor {
-        (ATTR_FG_INV[attr as usize], ATTR_BG_INV[attr as usize])
+        (attrs.fg_inv[attr as usize], attrs.bg_inv[attr as usize])
     } else {
-        (ATTR_FG[attr as usize], ATTR_BG[attr as usize])
+        (attrs.fg[attr as usize], attrs.bg[attr as usize])
     };
 
     let scale_x = fb.scale_x as usize;
@@ -1185,7 +1240,7 @@ unsafe fn render_cell(fb: &Fb, row: usize, col: usize, cursor: bool) {
         if cursor {
             key |= 1 << 17;
         }
-        if let Some(blk) = cell_block(fb, key, ch, fg_v, bg_v) {
+        if let Some(blk) = cell_block(fb, state, key, ch, fg_v, bg_v) {
             blit_cell(fb, x0, y0, blk, CELL_W * scale_x);
             return;
         }

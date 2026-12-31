@@ -92,6 +92,25 @@ static const char *icon_editor[16] = {
     "................",
 };
 
+static const char *icon_player[16] = {
+    "................",
+    "..llllllllllll..",
+    "..l##########d..",
+    "..l#bbbbbbbb#d..",
+    "..l#bggbbbbb#d..",
+    "..l#bggggbbb#d..",
+    "..l#bggggggb#d..",
+    "..l#bggggggg#d..",
+    "..l#bggggggb#d..",
+    "..l#bggggbbb#d..",
+    "..l#bggbbbbb#d..",
+    "..l#bbbbbbbb#d..",
+    "..l#bbbbbbbb#d..",
+    "..l##########d..",
+    "..dddddddddddd..",
+    "................",
+};
+
 static const char *icon_tester[16] = {
     "................",
     "..llllllllllll..",
@@ -324,6 +343,8 @@ static const char **icon_for_app(int app_idx) {
     unsigned int icon = desk_apps[app_idx].icon;
     if (icon == WIN_ICON_VIEWER)
         return icon_viewer;
+    if (icon == WIN_ICON_PLAYER)
+        return icon_player;
     if (icon == WIN_ICON_EDITOR)
         return icon_editor;
     if (icon == WIN_ICON_OPENTESTER)

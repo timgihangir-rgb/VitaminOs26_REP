@@ -148,6 +148,7 @@ static char view_name[FM_NAME_MAX];
 static int focused;
 static int ctrl_down, shift_down, e0_state;
 static unsigned int last_mouse_seq;
+static unsigned int last_mouse_wheel;
 static unsigned int prev_mouse_buttons;
 static int click_row = -1;
 static unsigned long long click_tick;
@@ -2727,10 +2728,14 @@ static void drain_keys(void) {
 static void poll_mouse(void) {
     struct gfx_mouse *m = MOUSE;
     unsigned int b, seq;
-    int local_x, local_y, row, idx;
+    int local_x, local_y, row, idx, wheel_delta;
     int left_press, right_press;
     if (m->magic != MOUSE_MAGIC)
         return;
+    /* Счётчик колеса читаем до проверки seq: прокрутка может прийти
+     * отдельным событием, не меняющим кнопки. */
+    wheel_delta = (int)m->wheel - (int)last_mouse_wheel;
+    last_mouse_wheel = (unsigned int)m->wheel;
     seq = m->seq;
     if (seq == last_mouse_seq)
         return;
@@ -2738,6 +2743,20 @@ static void poll_mouse(void) {
     b = m->buttons;
     local_x = m->x - win->x;
     local_y = m->y - (win->y + WIN_TITLE_H);
+    if (wheel_delta != 0 && focused && !prompt_mode && !menu_open &&
+        mode != MODE_HELP &&
+        local_x >= 0 && local_x < client_w &&
+        local_y >= 0 && local_y < client_h) {
+        int rows = -wheel_delta * 3;
+        if (mode == MODE_VIEW)
+            view_scroll_by(rows);
+        else if (mode == MODE_FIND)
+            find_move(rows);
+        else if (mode == MODE_LIST)
+            list_move(rows);
+        prev_mouse_buttons = b;
+        return;
+    }
     left_press = (b & MOUSE_LEFT) && !(prev_mouse_buttons & MOUSE_LEFT);
     right_press = (b & MOUSE_RIGHT) && !(prev_mouse_buttons & MOUSE_RIGHT);
 
@@ -2952,6 +2971,7 @@ void _start(unsigned long argc, char **argv, unsigned int vga_offset) {
 
     focused = (win->flags & WIN_FOCUSED) != 0;
     last_mouse_seq = MOUSE->seq;
+    last_mouse_wheel = (unsigned int)MOUSE->wheel;
     prev_mouse_buttons = MOUSE->buttons;
 
     for (;;) {

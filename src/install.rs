@@ -29,10 +29,6 @@ const MARKER_PATH: &str = "/etc/installer";
 static STAGE1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stage1.bin"));
 static STAGE2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stage2.bin"));
 
-/// Секторный буфер копирования живёт в .bss: на стеке 4 КиБ в глубокой
-/// цепочке вызовов нежелательны.
-static mut COPY_BUF: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
-
 /// Диагностика установщика в COM1: меню рисует /bin/installer, а ход
 /// установки виден в serial (и при отладке в QEMU).
 fn ser(msg: &str) {
@@ -181,7 +177,8 @@ pub fn install_to(
     // к их адресу добавляем базу live-ФС внутри устройства (не 0, если live
     // сам установлен в разделе).
     let live_base = (live_offset * SECTORS_PER_BLOCK as u64) as u32;
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(COPY_BUF) };
+    let mut buf_box = alloc::boxed::Box::new([0u8; BLOCK_SIZE]);
+    let buf: &mut [u8; BLOCK_SIZE] = &mut buf_box;
     let mut b: u64 = 0;
     while b < live_blocks {
         live_on();
@@ -244,7 +241,7 @@ pub fn install_to(
 /// Стандартные ярлыки рабочего стола: (имя файла, подпись, имя программы).
 /// Ярлык создаётся только если соответствующая программа реально попала
 /// на цель (не снята галочкой в меню установщика).
-const DESK_SEEDS: [(&str, &str, &str); 7] = [
+const DESK_SEEDS: [(&str, &str, &str); 8] = [
     ("Terminal.shortcut", "Terminal", "term"),
     ("Files.shortcut", "Files", "files"),
     ("Browser.shortcut", "Browser", "browser"),
@@ -252,6 +249,7 @@ const DESK_SEEDS: [(&str, &str, &str); 7] = [
     ("Doom.shortcut", "DOOM", "doom"),
     ("Settings.shortcut", "Settings", "settings"),
     ("Viewer.shortcut", "Viewer", "viewer"),
+    ("Player.shortcut", "Player", "player"),
 ];
 
 /// Расставляет ярлыки на рабочий стол новой учётки на смонтированной цели.

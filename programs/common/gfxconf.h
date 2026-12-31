@@ -79,6 +79,7 @@ struct gfx_config {
     int files_w, files_h;
     int editor_w, editor_h;
     int viewer_w, viewer_h;
+    int player_w, player_h;
 };
 
 static struct gfx_config gfx_cfg = {
@@ -109,7 +110,7 @@ static struct gfx_config gfx_cfg = {
     0x808080, 0xDFDFDF,
     0x000080, 0xFFFFFF,         /* menu selection */
     0xFFFFFF, 0x000000,         /* cursor */
-    720, 520, 860, 580, 820, 560 /* app window sizes */
+    720, 520, 860, 580, 820, 560, 500, 240 /* app window sizes */
     /* Terminal window size lives in the user's ~/term.conf, not here. */
 };
 
@@ -426,6 +427,10 @@ static void gc_apply(const char *key, const char *value) {
         gfx_cfg.viewer_w = gc_parse_int(value, gfx_cfg.viewer_w);
     else if (gc_streq(key, "app.viewer.height"))
         gfx_cfg.viewer_h = gc_parse_int(value, gfx_cfg.viewer_h);
+    else if (gc_streq(key, "app.player.width"))
+        gfx_cfg.player_w = gc_parse_int(value, gfx_cfg.player_w);
+    else if (gc_streq(key, "app.player.height"))
+        gfx_cfg.player_h = gc_parse_int(value, gfx_cfg.player_h);
 }
 
 static void gfx_conf_validate(void) {
@@ -468,6 +473,8 @@ static void gfx_conf_validate(void) {
     gfx_cfg.editor_h = gc_clamp(gfx_cfg.editor_h, 200, 800);
     gfx_cfg.viewer_w = gc_clamp(gfx_cfg.viewer_w, 300, 1280);
     gfx_cfg.viewer_h = gc_clamp(gfx_cfg.viewer_h, 200, 800);
+    gfx_cfg.player_w = gc_clamp(gfx_cfg.player_w, 280, 1280);
+    gfx_cfg.player_h = gc_clamp(gfx_cfg.player_h, 180, 800);
 }
 
 /* Собирает путь /home/<user>/gfx.conf для текущего пользователя.

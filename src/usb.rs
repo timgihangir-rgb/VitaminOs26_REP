@@ -16,6 +16,8 @@
 // Режим — опросный, как AHCI в ahci.rs и rtl8139 в net.rs: прерывания USB
 // не поднимаем, точку IN дёргаем из задачи раз в пару тиков. USB-контроллер
 // на старых платах один, а лишний irq в 8259 без надобности.
+// shortcut: опрос раз в 2 мс вместо IRQ на завершение TD; потолок — лишние
+// пробуждения и задержка до 2 мс, следующий шаг — включить USBINTR.
 //
 // ── Про link pointer ──────────────────────────────────────────────────────
 // Здесь есть расхождение между спецификацией UHCI 1.1 и моделью QEMU, и
@@ -37,7 +39,7 @@
 // Регистры и битовые поля сверены с hw/usb/hcd-uhci.c, hw/usb/uhci-regs.h
 // (QEMU) и разделом 4.3 спецификации UHCI 1.1.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use crate::memory::PHYS_MEM_OFFSET;
 
@@ -96,8 +98,6 @@ enum Style {
     /// Как в модели QEMU: активность — бит 23 поля ctrl, конец цепочки — бит 0.
     Qemu,
 }
-
-static mut STYLE: Style = Style::Qemu;
 
 impl Style {
     /// Link pointer элемента, который контроллер должен обработать.
@@ -178,37 +178,61 @@ struct Dma {
     report: [u8; 8],
 }
 
-static mut DMA: Dma = Dma {
-    qh_ctrl: Qh { link: 0, el_link: 0 },
-    td_setup: Td { link: 0, ctrl: 0, token: 0, data: 0 },
-    td_data: Td { link: 0, ctrl: 0, token: 0, data: 0 },
-    td_status: Td { link: 0, ctrl: 0, token: 0, data: 0 },
-    qh_in: Qh { link: 0, el_link: 0 },
-    td_in: Td { link: 0, ctrl: 0, token: 0, data: 0 },
-    setup: [0; 8],
-    desc: [0; 256],
-    report: [0; 8],
-};
+impl Dma {
+    const fn new() -> Dma {
+        Dma {
+            qh_ctrl: Qh { link: 0, el_link: 0 },
+            td_setup: Td { link: 0, ctrl: 0, token: 0, data: 0 },
+            td_data: Td { link: 0, ctrl: 0, token: 0, data: 0 },
+            td_status: Td { link: 0, ctrl: 0, token: 0, data: 0 },
+            qh_in: Qh { link: 0, el_link: 0 },
+            td_in: Td { link: 0, ctrl: 0, token: 0, data: 0 },
+            setup: [0; 8],
+            desc: [0; 256],
+            report: [0; 8],
+        }
+    }
+}
 
 /// Список кадров: 1024 указателя по 4 байта, страница выровнена.
 #[repr(C, align(4096))]
 struct Frames([u32; 1024]);
-static mut FRAME_LIST: Frames = Frames([0; 1024]);
 
-// ─── Состояние ───────────────────────────────────────────────────────────
-static mut IO_BASE: u16 = 0;
-/// Адрес HID-клавиатуры на шине USB.
-static mut DEV_ADDR: u8 = 0;
-static mut EP_IN: u8 = 0;
+struct UsbState {
+    style: Style,
+    dma: Dma,
+    frame_list: Frames,
+    /// Адрес HID-клавиатуры на шине USB.
+    dev_addr: u8,
+    ep_in: u8,
+    /// Клавиши, нажатые по последнему отчёту: HID присылает весь текущий набор,
+    /// а не поток событий, поэтому разности и дают make/break.
+    held: [u8; 6],
+    mods: u8,
+}
+
+impl UsbState {
+    const fn new() -> UsbState {
+        UsbState {
+            style: Style::Qemu,
+            dma: Dma::new(),
+            frame_list: Frames([0; 1024]),
+            dev_addr: 0,
+            ep_in: 0,
+            held: [0; 6],
+            mods: 0,
+        }
+    }
+}
+
+static USB: crate::sync::Cell<UsbState, crate::sync::UsbLock> =
+    crate::sync::Cell::new(UsbState::new());
+static IO_BASE: AtomicU16 = AtomicU16::new(0);
 /// Клавиатура найдена и обслуживается: 8042 в этом случае игнорируется
 /// (в BIOS с legacy-эмуляцией USB-клавиатура приходит в оба канала).
 static OWNED: AtomicBool = AtomicBool::new(false);
 /// Счётчик принятых HID-отчётов.
-static mut REPORTS: u64 = 0;
-/// Клавиши, нажатые по последнему отчёту: HID присылает весь текущий набор,
-/// а не поток событий, поэтому разности и дают make/break.
-static mut HELD: [u8; 6] = [0; 6];
-static mut MODS: u8 = 0;
+static REPORTS: AtomicU64 = AtomicU64::new(0);
 
 fn diag(msg: &str) {
     crate::vga::serial_write_atomic("[U] ");
@@ -227,13 +251,15 @@ fn diag_u(label: &str, v: u64) {
 #[inline]
 fn rd_reg(off: u16) -> u16 {
     use x86_64::instructions::port::Port;
-    unsafe { Port::<u16>::new(IO_BASE + off).read() }
+    let io = IO_BASE.load(Ordering::Relaxed);
+    unsafe { Port::<u16>::new(io + off).read() }
 }
 
 #[inline]
 fn wr_reg(off: u16, v: u16) {
     use x86_64::instructions::port::Port;
-    unsafe { Port::<u16>::new(IO_BASE + off).write(v) }
+    let io = IO_BASE.load(Ordering::Relaxed);
+    unsafe { Port::<u16>::new(io + off).write(v) }
 }
 
 /// Физический адрес DMA-структуры: ядро отображено со сдвигом
@@ -318,11 +344,12 @@ fn find_uhci() -> Option<u16> {
 unsafe fn controller_start() -> bool {
     // Сброс. После HCRESET контроллер обязан выставить HCHALTED.
     wr_reg(REG_USBCMD, CMD_HCRESET);
-    for _ in 0..100_000 {
+    let mut w = crate::halt::Wait::new(1000, 100_000);
+    while !w.expired() {
         if rd_reg(REG_USBSTS) & STS_HCHALTED != 0 {
             break;
         }
-        core::hint::spin_loop();
+        w.step();
     }
     if rd_reg(REG_USBSTS) & STS_HCHALTED == 0 {
         diag("controller reset did not halt");
@@ -337,30 +364,34 @@ unsafe fn controller_start() -> bool {
     wr_reg(REG_USBFRNUM, 0);
     wr_reg(REG_SOFMOD, 64);
 
-    let base = core::ptr::addr_of!(DMA) as *const u8;
-    let fl = phys(core::ptr::addr_of!(FRAME_LIST) as *const u8);
-    wr_reg(REG_FLBASEADD, (fl & 0xFFFF) as u16);
-    wr_reg(REG_FLBASEADD + 2, (fl >> 16) as u16);
+    crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| {
+        let st = USB.get(g);
+        let dma_ptr = core::ptr::addr_of_mut!(st.dma);
+        let base = dma_ptr as *const u8;
+        let fl = phys(core::ptr::addr_of!(st.frame_list.0) as *const u8);
+        wr_reg(REG_FLBASEADD, (fl & 0xFFFF) as u16);
+        wr_reg(REG_FLBASEADD + 2, (fl >> 16) as u16);
 
-    // Список кадров: все 1024 кадра указывают на управляющий QH.
-    let entry = STYLE.frame_entry(phys_field(base, core::ptr::addr_of!(DMA.qh_ctrl)));
-    let fl_ptr = core::ptr::addr_of_mut!(FRAME_LIST.0) as *mut u32;
-    for i in 0..1024 {
-        core::ptr::write_volatile(fl_ptr.add(i), entry);
-    }
+        // Список кадров: все 1024 кадра указывают на управляющий QH.
+        let entry = st.style.frame_entry(phys_field(base, core::ptr::addr_of!((*dma_ptr).qh_ctrl)));
+        let fl_ptr = core::ptr::addr_of_mut!(st.frame_list.0) as *mut u32;
+        for i in 0..1024 {
+            core::ptr::write_volatile(fl_ptr.add(i), entry);
+        }
 
-    // Управляющий QH пуст: элементов нет. Он ссылается на QH приёма отчётов
-    // HID, поэтому interrupt-IN точка тоже попадает в расписание.
-    let qh = core::ptr::addr_of_mut!(DMA.qh_ctrl);
-    let qh_in_p = phys_field(base, core::ptr::addr_of!(DMA.qh_in));
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*qh).link),
-        (qh_in_p & !0xF) | QEMU_LINK_Q,
-    );
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh).el_link), STYLE.term());
-    let qh_in = core::ptr::addr_of_mut!(DMA.qh_in);
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh_in).link), QEMU_LINK_T);
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh_in).el_link), STYLE.term());
+        // Управляющий QH пуст: элементов нет. Он ссылается на QH приёма отчётов
+        // HID, поэтому interrupt-IN точка тоже попадает в расписание.
+        let qh = core::ptr::addr_of_mut!((*dma_ptr).qh_ctrl);
+        let qh_in_p = phys_field(base, core::ptr::addr_of!((*dma_ptr).qh_in));
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!((*qh).link),
+            (qh_in_p & !0xF) | QEMU_LINK_Q,
+        );
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh).el_link), st.style.term());
+        let qh_in = core::ptr::addr_of_mut!((*dma_ptr).qh_in);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh_in).link), QEMU_LINK_T);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh_in).el_link), st.style.term());
+    });
 
     // Запускаем расписание — после этого контроллер пошёл по списку кадров.
     wr_reg(REG_USBCMD, CMD_RS);
@@ -389,106 +420,138 @@ unsafe fn port_reset(port: u16) -> bool {
 }
 
 // ─── Control transfer ────────────────────────────────────────────────────
+/// Сериализует control-транзакции: DMA-дескрипторы (qh_ctrl, td_*) общие,
+/// второй конкурентный вызов сломал бы цепочку TD.
+static CTRL_LOCK: crate::scheduler::TaskLock = crate::scheduler::TaskLock::named(
+    4,
+    crate::scheduler::task_rank::USB_CTRL,
+    "usb_ctrl",
+);
+
+/// Забирает CTRL_LOCK у остановленной задачи (kill/reap/pause).
+pub unsafe fn reclaim_lock(pid: usize) -> bool {
+    CTRL_LOCK.reclaim_quiesced(pid)
+}
+
 /// Передача SETUP (+ необязательные DATA и STATUS) на адрес `dev`, ep 0.
 ///
 /// `data_in` — направление DATA-стадии; при `false` это OUT (или вовсе без
 /// DATA-стадии, если `data` пуст).
-unsafe fn control(dev: u8, setup: [u8; 8], data: &mut [u8], data_in: bool) -> bool {
-    let base = core::ptr::addr_of!(DMA) as *const u8;
-    let style = STYLE;
-    let qh = core::ptr::addr_of_mut!(DMA.qh_ctrl);
-    let td_setup = core::ptr::addr_of_mut!(DMA.td_setup);
-    let td_data = core::ptr::addr_of_mut!(DMA.td_data);
-    let td_status = core::ptr::addr_of_mut!(DMA.td_status);
-    let setup_buf = core::ptr::addr_of_mut!(DMA.setup) as *mut u8;
+unsafe fn control(
+    dev: u8,
+    setup: [u8; 8],
+    data_ptr: *mut u8,
+    data_len: usize,
+    data_in: bool,
+) -> bool {
+    let _ctrl = CTRL_LOCK.acquire();
+    let has_data = data_len != 0;
+    crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| {
+        let st = USB.get(g);
+        let style = st.style;
+        let dma_ptr = core::ptr::addr_of_mut!(st.dma);
+        let base = dma_ptr as *const u8;
+        let qh = core::ptr::addr_of_mut!((*dma_ptr).qh_ctrl);
+        let td_setup = core::ptr::addr_of_mut!((*dma_ptr).td_setup);
+        let td_data = core::ptr::addr_of_mut!((*dma_ptr).td_data);
+        let td_status = core::ptr::addr_of_mut!((*dma_ptr).td_status);
+        let setup_buf = core::ptr::addr_of_mut!((*dma_ptr).setup) as *mut u8;
 
-    for i in 0..8 {
-        core::ptr::write_volatile(setup_buf.add(i), setup[i]);
-    }
+        for i in 0..8 {
+            core::ptr::write_volatile(setup_buf.add(i), setup[i]);
+        }
 
-    let td_setup_p = phys_field(base, td_setup);
-    let td_data_p = phys_field(base, td_data);
-    let td_status_p = phys_field(base, td_status);
+        let td_setup_p = phys_field(base, td_setup);
+        let td_data_p = phys_field(base, td_data);
+        let td_status_p = phys_field(base, td_status);
 
-    // SETUP-стадия.
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_setup).ctrl), TD_CTRL_ACTIVE);
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td_setup).token),
-        token(PID_SETUP, dev, 0, 8),
-    );
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td_setup).data),
-        phys(setup_buf as *const u8),
-    );
-
-    // STATUS-стадия: направление противоположно DATA-стадии, а без DATA
-    // (управляющая передача вроде SET_ADDRESS) это всегда IN.
-    let has_data = !data.is_empty();
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_status).link), style.term());
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_status).ctrl), TD_CTRL_ACTIVE);
-    let status_pid = if has_data && data_in { PID_OUT } else { PID_IN };
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td_status).token),
-        token(status_pid, dev, 0, 0),
-    );
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_status).data), 0);
-
-    // DATA-стадия (необязательная). Замыкаем цепочку справа налево:
-    // SETUP -> DATA -> STATUS, иначе последний TD до контроллера не дойдёт.
-    if has_data {
-        let pid = if data_in { PID_IN } else { PID_OUT };
+        // SETUP-стадия.
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_setup).ctrl), TD_CTRL_ACTIVE);
         core::ptr::write_volatile(
-            core::ptr::addr_of_mut!((*td_data).link),
-            style.active(td_status_p),
-        );
-        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_data).ctrl), TD_CTRL_ACTIVE);
-        core::ptr::write_volatile(
-            core::ptr::addr_of_mut!((*td_data).token),
-            token(pid, dev, 0, data.len()),
+            core::ptr::addr_of_mut!((*td_setup).token),
+            token(PID_SETUP, dev, 0, 8),
         );
         core::ptr::write_volatile(
-            core::ptr::addr_of_mut!((*td_data).data),
-            phys(data.as_mut_ptr() as *const u8),
+            core::ptr::addr_of_mut!((*td_setup).data),
+            phys(setup_buf as *const u8),
         );
-    }
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td_setup).link),
-        style.active(if has_data { td_data_p } else { td_status_p }),
-    );
 
-    // Запускаем цепочку: элемент QH указывает на первый TD.
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*qh).el_link),
-        style.active(td_setup_p),
-    );
+        // STATUS-стадия: направление противоположно DATA-стадии, а без DATA
+        // (управляющая передача вроде SET_ADDRESS) это всегда IN.
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_status).link), style.term());
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_status).ctrl), TD_CTRL_ACTIVE);
+        let status_pid = if has_data && data_in { PID_OUT } else { PID_IN };
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!((*td_status).token),
+            token(status_pid, dev, 0, 0),
+        );
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_status).data), 0);
+
+        // DATA-стадия (необязательная). Замыкаем цепочку справа налево:
+        // SETUP -> DATA -> STATUS, иначе последний TD до контроллера не дойдёт.
+        if has_data {
+            let pid = if data_in { PID_IN } else { PID_OUT };
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*td_data).link),
+                style.active(td_status_p),
+            );
+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*td_data).ctrl), TD_CTRL_ACTIVE);
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*td_data).token),
+                token(pid, dev, 0, data_len),
+            );
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*td_data).data),
+                phys(data_ptr as *const u8),
+            );
+        }
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!((*td_setup).link),
+            style.active(if has_data { td_data_p } else { td_status_p }),
+        );
+
+        // Запускаем цепочку: элемент QH указывает на первый TD.
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!((*qh).el_link),
+            style.active(td_setup_p),
+        );
+    });
 
     // Ждём, пока QH опустеет.
     let mut waited = 0u64;
     loop {
-        let el = core::ptr::read_volatile(core::ptr::addr_of!((*qh).el_link));
-        if style.is_idle(el) {
+        let idle = crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| {
+            let st = USB.get(g);
+            let el = core::ptr::read_volatile(core::ptr::addr_of!(st.dma.qh_ctrl.el_link));
+            st.style.is_idle(el)
+        });
+        if idle {
             break;
         }
         if waited >= FRAMES_WAIT {
             diag("control transfer timeout");
-            diag_u("  el_link", el as u64);
-            diag_u("  setup.ctrl", core::ptr::read_volatile(
-                core::ptr::addr_of!((*td_setup).ctrl)) as u64);
-            diag_u("  data.ctrl", core::ptr::read_volatile(
-                core::ptr::addr_of!((*td_data).ctrl)) as u64);
-            diag_u("  status.ctrl", core::ptr::read_volatile(
-                core::ptr::addr_of!((*td_status).ctrl)) as u64);
-            diag_u("  sts", rd_reg(REG_USBSTS) as u64);
-            let mut hex = [0u8; 24];
-            let sb = core::ptr::addr_of!(DMA.setup) as *const u8;
-            for i in 0..8 {
-                hex[i * 3] = b"0123456789abcdef"[(*sb.add(i) >> 4) as usize];
-                hex[i * 3 + 1] = b"0123456789abcdef"[(*sb.add(i) & 0xf) as usize];
-                hex[i * 3 + 2] = b' ';
-            }
-            crate::vga::serial_write_atomic("[U]   setup=");
-            crate::vga::serial_write_atomic(core::str::from_utf8(&hex).unwrap_or("?"));
-            crate::vga::serial_putchar(b'\n');
+            crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| {
+                let st = USB.get(g);
+                let el = core::ptr::read_volatile(core::ptr::addr_of!(st.dma.qh_ctrl.el_link));
+                diag_u("  el_link", el as u64);
+                diag_u("  setup.ctrl", core::ptr::read_volatile(
+                    core::ptr::addr_of!(st.dma.td_setup.ctrl)) as u64);
+                diag_u("  data.ctrl", core::ptr::read_volatile(
+                    core::ptr::addr_of!(st.dma.td_data.ctrl)) as u64);
+                diag_u("  status.ctrl", core::ptr::read_volatile(
+                    core::ptr::addr_of!(st.dma.td_status.ctrl)) as u64);
+                diag_u("  sts", rd_reg(REG_USBSTS) as u64);
+                let mut hex = [0u8; 24];
+                let sb = core::ptr::addr_of!(st.dma.setup) as *const u8;
+                for i in 0..8 {
+                    hex[i * 3] = b"0123456789abcdef"[(*sb.add(i) >> 4) as usize];
+                    hex[i * 3 + 1] = b"0123456789abcdef"[(*sb.add(i) & 0xf) as usize];
+                    hex[i * 3 + 2] = b' ';
+                }
+                crate::vga::serial_write_atomic("[U]   setup=");
+                crate::vga::serial_write_atomic(core::str::from_utf8(&hex).unwrap_or("?"));
+                crate::vga::serial_putchar(b'\n');
+            });
             return false;
         }
         // FRAMES_WAIT кадров по 10 мс: таймаут остался прежним (~0.3 с),
@@ -497,20 +560,28 @@ unsafe fn control(dev: u8, setup: [u8; 8], data: &mut [u8], data_in: bool) -> bo
         waited += 1;
     }
 
-    let mut ok = core::ptr::read_volatile(core::ptr::addr_of!((*td_setup).ctrl)) & TD_CTRL_ERROR == 0;
-    if has_data && ok {
-        ok = core::ptr::read_volatile(core::ptr::addr_of!((*td_data).ctrl)) & TD_CTRL_ERROR == 0;
-    }
+    let (ok, setup_ctrl, data_ctrl, status_ctrl) = crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| {
+        let st = USB.get(g);
+        let style = st.style;
+        let setup_ctrl = core::ptr::read_volatile(core::ptr::addr_of!(st.dma.td_setup.ctrl));
+        let data_ctrl = core::ptr::read_volatile(core::ptr::addr_of!(st.dma.td_data.ctrl));
+        let status_ctrl = core::ptr::read_volatile(core::ptr::addr_of!(st.dma.td_status.ctrl));
+        let mut ok = setup_ctrl & TD_CTRL_ERROR == 0;
+        if has_data && ok {
+            ok = data_ctrl & TD_CTRL_ERROR == 0;
+        }
+        // Сбрасываем QH в исходное состояние: он всё это время в списке кадров.
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!(st.dma.qh_ctrl.el_link),
+            style.term(),
+        );
+        (ok, setup_ctrl, data_ctrl, status_ctrl)
+    });
     if !ok {
-        diag_u("  setup.ctrl", core::ptr::read_volatile(
-            core::ptr::addr_of!((*td_setup).ctrl)) as u64);
-        diag_u("  data.ctrl", core::ptr::read_volatile(
-            core::ptr::addr_of!((*td_data).ctrl)) as u64);
-        diag_u("  status.ctrl", core::ptr::read_volatile(
-            core::ptr::addr_of!((*td_status).ctrl)) as u64);
+        diag_u("  setup.ctrl", setup_ctrl as u64);
+        diag_u("  data.ctrl", data_ctrl as u64);
+        diag_u("  status.ctrl", status_ctrl as u64);
     }
-    // Сбрасываем QH в исходное состояние: он всё это время в списке кадров.
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh).el_link), style.term());
     ok
 }
 
@@ -534,8 +605,11 @@ unsafe fn read_descriptor(dev: u8, kind: u8, offset: u8, len: usize) -> bool {
     setup[4] = 0x09; // language ID: US English. Для строковых дескрипторов он
     setup[5] = 0x04; // обязателен, остальные устройство просто игнорируют.
     setup[6] = len as u8;
-    let buf = &mut DMA.desc[..len];
-    control(dev, setup, buf, true)
+    let buf = crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| {
+        let st = USB.get(g);
+        core::ptr::addr_of_mut!(st.dma.desc) as *mut u8
+    });
+    control(dev, setup, buf, len, true)
 }
 
 fn set_address(dev: u8, addr: u8) -> bool {
@@ -543,12 +617,12 @@ fn set_address(dev: u8, addr: u8) -> bool {
     setup[0] = 0x00; // OUT, стандартный, устройство
     setup[1] = 0x05; // SET_ADDRESS
     setup[2] = addr; // wValue: адрес в младшем байте
-    unsafe { control(dev, setup, &mut [], false) }
+    unsafe { control(dev, setup, core::ptr::null_mut(), 0, false) }
 }
 
 /// Копия DMA-буфера: дескрипторы наружу отдаём по месту, из стека.
 fn take_desc() -> [u8; 256] {
-    unsafe { DMA.desc }
+    crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| USB.get(g).dma.desc)
 }
 
 /// Полный device descriptor. По спецификации его запрашивают в два приёма:
@@ -755,9 +829,10 @@ fn handle_report(rep: &[u8; 8]) {
         (1 << 7, 0x5B, true),  // Right GUI
     ];
     let mods = rep[0];
-    unsafe {
+    crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| {
+        let st = USB.get(g);
         for &(bit, sc, e0) in MOD_BITS.iter() {
-            let was = MODS & bit != 0;
+            let was = st.mods & bit != 0;
             let now = mods & bit != 0;
             if was == now {
                 continue;
@@ -767,11 +842,11 @@ fn handle_report(rep: &[u8; 8]) {
                 crate::keyboard::push_scancode_usb(sc | 0x80);
             }
         }
-        MODS = mods;
+        st.mods = mods;
 
         for i in 0..6 {
             let cur = rep[i + 2];
-            let prev = HELD[i];
+            let prev = st.held[i];
             if cur == prev {
                 continue;
             }
@@ -788,51 +863,59 @@ fn handle_report(rep: &[u8; 8]) {
                     push_key(sc, e0);
                 }
             }
-            HELD[i] = cur;
+            st.held[i] = cur;
         }
-        REPORTS += 1;
-    }
+    });
+    REPORTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Готовит interrupt-IN точку на приём отчётов.
 unsafe fn arm_in() {
-    let base = core::ptr::addr_of!(DMA) as *const u8;
-    let style = STYLE;
-    let qh = core::ptr::addr_of_mut!(DMA.qh_in);
-    let td = core::ptr::addr_of_mut!(DMA.td_in);
-    let rep = core::ptr::addr_of_mut!(DMA.report) as *mut u8;
-    for i in 0..8 {
-        core::ptr::write_volatile(rep.add(i), 0);
-    }
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).link), style.term());
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).ctrl), TD_CTRL_ACTIVE);
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td).token),
-        token(PID_IN, DEV_ADDR, EP_IN & 0x0F, 8),
-    );
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).data), phys(rep as *const u8));
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh).link), QEMU_LINK_T);
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*qh).el_link),
-        style.active(phys_field(base, td)),
-    );
+    crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| {
+        let st = USB.get(g);
+        let style = st.style;
+        let dma_ptr = core::ptr::addr_of_mut!(st.dma);
+        let base = dma_ptr as *const u8;
+        let qh = core::ptr::addr_of_mut!((*dma_ptr).qh_in);
+        let td = core::ptr::addr_of_mut!((*dma_ptr).td_in);
+        let rep = core::ptr::addr_of_mut!((*dma_ptr).report) as *mut u8;
+        for i in 0..8 {
+            core::ptr::write_volatile(rep.add(i), 0);
+        }
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).link), style.term());
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).ctrl), TD_CTRL_ACTIVE);
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!((*td).token),
+            token(PID_IN, st.dev_addr, st.ep_in & 0x0F, 8),
+        );
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).data), phys(rep as *const u8));
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh).link), QEMU_LINK_T);
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!((*qh).el_link),
+            style.active(phys_field(base, td)),
+        );
+    });
 }
 
 /// Забирает один отчёт, если он есть. Не блокирует.
 unsafe fn poll_once() -> bool {
-    let style = STYLE;
-    let qh = core::ptr::addr_of!(DMA.qh_in);
-    let el = core::ptr::read_volatile(core::ptr::addr_of!((*qh).el_link));
-    if !style.is_idle(el) {
-        return false; // точка ещё занята: отчёта нет
-    }
-    let td = core::ptr::addr_of!(DMA.td_in);
-    let failed = core::ptr::read_volatile(core::ptr::addr_of!((*td).ctrl)) & TD_CTRL_ERROR != 0;
-    let rep_buf = core::ptr::addr_of!(DMA.report) as *mut u8;
-    let mut rep = [0u8; 8];
-    for i in 0..8 {
-        rep[i] = core::ptr::read_volatile(rep_buf.add(i));
-    }
+    let Some((failed, rep)) = crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| {
+        let st = USB.get(g);
+        let el = core::ptr::read_volatile(core::ptr::addr_of!(st.dma.qh_in.el_link));
+        if !st.style.is_idle(el) {
+            return None; // точка ещё занята: отчёта нет
+        }
+        let failed =
+            core::ptr::read_volatile(core::ptr::addr_of!(st.dma.td_in.ctrl)) & TD_CTRL_ERROR != 0;
+        let rep_buf = core::ptr::addr_of!(st.dma.report) as *const u8;
+        let mut rep = [0u8; 8];
+        for i in 0..8 {
+            rep[i] = core::ptr::read_volatile(rep_buf.add(i));
+        }
+        Some((failed, rep))
+    }) else {
+        return false;
+    };
     arm_in();
     if failed {
         diag("hid interrupt endpoint reported an error");
@@ -850,7 +933,7 @@ pub fn owns_keyboard() -> bool {
 
 /// Сколько HID-отчётов принято (для диагностики: 0 = USB-клавиатуры нет).
 pub fn reports() -> u64 {
-    unsafe { REPORTS }
+    REPORTS.load(Ordering::Relaxed)
 }
 
 /// Обслуживает один порт: сброс, адрес, дескрипторы, HID boot protocol.
@@ -862,8 +945,9 @@ unsafe fn probe_port(port: u16) -> Option<u8> {
     // Первым запросом по спецификации идёт SET_ADDRESS: после сброса порта
     // устройство слушает только адрес 0, и всё остальное до присвоения
     // адреса оно игнорирует (а многие просто зависают на этом).
-    DEV_ADDR = 1;
-    if !set_address(0, DEV_ADDR) {
+    crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| USB.get(g).dev_addr = 1);
+    let dev = 1;
+    if !set_address(0, dev) {
         diag("SET_ADDRESS failed");
         return None;
     }
@@ -872,7 +956,7 @@ unsafe fn probe_port(port: u16) -> Option<u8> {
     crate::scheduler::sleep_until(crate::scheduler::ticks() + 300);
 
     let mut dev_desc = [0u8; 18];
-    if !read_device_descriptor(DEV_ADDR, &mut dev_desc) {
+    if !read_device_descriptor(dev, &mut dev_desc) {
         diag("GET_DESCRIPTOR device failed");
         return None;
     }
@@ -881,7 +965,7 @@ unsafe fn probe_port(port: u16) -> Option<u8> {
     }
 
     let mut cfg = [0u8; 256];
-    if !read_config_descriptor(DEV_ADDR, &mut cfg) {
+    if !read_config_descriptor(dev, &mut cfg) {
         diag("GET_DESCRIPTOR config failed");
         return None;
     }
@@ -900,23 +984,24 @@ unsafe fn probe_port(port: u16) -> Option<u8> {
     setup[1] = 0x09; // SET_PROTOCOL
     setup[2] = 0; // protocol = boot (0)
     setup[4] = iface;
-    if !control(DEV_ADDR, setup, &mut [], false) {
+    if !control(dev, setup, core::ptr::null_mut(), 0, false) {
         diag("SET_PROTOCOL failed");
         return None;
     }
-    EP_IN = ep;
+    crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| USB.get(g).ep_in = ep);
     Some(ep)
 }
 
 unsafe fn init() -> bool {
-    IO_BASE = match find_uhci() {
+    let io = match find_uhci() {
         Some(io) => io,
         None => {
             diag("no UHCI controller");
             return false;
         }
     };
-    diag_u("uhci io", IO_BASE as u64);
+    IO_BASE.store(io, Ordering::Relaxed);
+    diag_u("uhci io", io as u64);
     if !controller_start() {
         return false;
     }
@@ -925,7 +1010,7 @@ unsafe fn init() -> bool {
     // переходим на «как в спецификации». Перебор виден в диагностике.
     let mut found = None;
     for style in [Style::Qemu, Style::Spec] {
-        STYLE = style;
+        crate::sync::locked_with_kind::<crate::sync::UsbLock, _>(|g| USB.get(g).style = style);
         for p in 0..PORTS {
             if let Some(ep) = probe_port(p) {
                 found = Some(ep);
@@ -963,15 +1048,17 @@ pub fn run() {
         if init() {
             let mut last = 0u64;
             loop {
-                // Тик = 1 мс: опрос раз в 20 мс, как и раньше при 100 Гц.
-                crate::scheduler::sleep_until(crate::scheduler::ticks() + 20);
+                // Тик = 1 мс: опрос раз в 2 мс (кадр UHCI — 1 мс), чтобы не
+                // копить задержку и потери отчётов HID.
+                crate::scheduler::sleep_until(crate::scheduler::ticks() + 2);
                 poll_once();
                 // В отладочной сборке — раз в секунду: на настоящем железе
                 // это единственный способ понять, доходят ли отчёты.
                 #[cfg(debug_assertions)]
-                if REPORTS != last {
-                    last = REPORTS;
-                    diag_u("reports", REPORTS);
+                let reports = REPORTS.load(Ordering::Relaxed);
+                if reports != last {
+                    last = reports;
+                    diag_u("reports", reports);
                 }
             }
         } else {

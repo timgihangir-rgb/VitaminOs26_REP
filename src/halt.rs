@@ -29,3 +29,41 @@ pub fn hlt() {
         core::arch::asm!("hlt", options(nostack, preserves_flags));
     }
 }
+
+/// Ожидание железа без busy-wait: раз в 256 итераций hlt отдаёт CPU
+/// планировщику (при IF=1), а таймаут считается по тикам, когда таймер
+/// уже идёт; до init прерываний остаётся ограничение по числу итераций.
+/// shortcut: всё ещё опрос без IRQ; следующий шаг — waitqueue/IRQ.
+pub struct Wait {
+    i: u32,
+    max_spins: u32,
+    timed: bool,
+    deadline: u64,
+}
+
+impl Wait {
+    pub fn new(max_ms: u64, max_spins: u32) -> Wait {
+        let timed = x86_64::instructions::interrupts::are_enabled()
+            && crate::scheduler::ticks() > 0;
+        Wait {
+            i: 0,
+            max_spins,
+            timed,
+            deadline: crate::scheduler::ticks() + max_ms,
+        }
+    }
+
+    pub fn expired(&self) -> bool {
+        self.i >= self.max_spins || (self.timed && crate::scheduler::ticks() >= self.deadline)
+    }
+
+    #[inline]
+    pub fn step(&mut self) {
+        self.i = self.i.wrapping_add(1);
+        if self.i & 0xFF == 0 && x86_64::instructions::interrupts::are_enabled() {
+            hlt();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}

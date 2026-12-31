@@ -83,12 +83,12 @@ struct Wal {
     staging: Vec<(u64, [u8; BLOCK_SIZE])>,
 }
 
-static mut WAL: Option<Wal> = None;
+static WAL: crate::sync::TaskCell<Option<Wal>> = crate::sync::TaskCell::new(None);
 
 fn with_wal<R>(f: impl FnOnce(&mut Wal) -> R) -> Option<R> {
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-        let w = WAL.as_mut()?;
-        Some(f(w))
+    crate::sync::vfs_locked(|g| {
+        let w = WAL.get(g);
+        w.as_mut().map(f)
     })
 }
 
@@ -151,16 +151,15 @@ fn decode_jsuper(buf: &[u8; BLOCK_SIZE]) -> Option<(u32, u32, [(u32, u32); SLOTS
 /// Пишет оба зеркала дескриптора. descs - только затронутые слоты.
 /// Вызывается с IF=1: blockev::write_block сам гасит прерывания на PIO.
 fn write_jsuper(next_seq: u32, applied_seq: u32, descs: &[(usize, u32, u32)]) -> bool {
-    // Статический буфер: экономим 4 КиБ стека в глубокой цепочке вызовов
-    // (однопроцессорное ядро, реентерабельности нет).
-    static mut JSUPER_BUF: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
-    let buf: &mut [u8; BLOCK_SIZE] = unsafe { &mut JSUPER_BUF };
-    encode_jsuper(buf, next_seq, applied_seq, descs);
-    // Оба зеркала идентичны; падение посреди записи оставляет хотя бы одно
-    // валидное (recover выбирает по magic+cksum, затем по старшему next_seq).
-    let ra = blockdev::write_block(JSUPER_A, buf);
-    let rb = blockdev::write_block(JSUPER_B, buf);
-    ra.is_ok() && rb.is_ok()
+    static JSUPER_BUF: crate::sync::TaskCell<[u8; BLOCK_SIZE]> =
+        crate::sync::TaskCell::new([0; BLOCK_SIZE]);
+    crate::sync::vfs_locked(|g| {
+        let buf = JSUPER_BUF.get(g);
+        encode_jsuper(buf, next_seq, applied_seq, descs);
+        let ra = blockdev::write_block(JSUPER_A, buf);
+        let rb = blockdev::write_block(JSUPER_B, buf);
+        ra.is_ok() && rb.is_ok()
+    })
 }
 
 // --- инициализация и восстановление -----------------------------------------
@@ -190,15 +189,15 @@ pub fn init() {
         (None, None) => (1, 0),
     };
 
-    unsafe {
-        WAL = Some(Wal {
+    crate::sync::vfs_locked(|g| {
+        *WAL.get(g) = Some(Wal {
             depth: 0,
             next_seq,
             applied_seq,
             ring_pos: 0,
             staging: Vec::new(),
         });
-    }
+    });
 }
 
 /// Свежий пустой журнал (после format_image).
@@ -278,15 +277,14 @@ pub fn recover() -> bool {
         }
         // Читаем прямо в статический буфер (экономия стека), сразу
         // отдаём в bcache::write.
-        static mut PAYLOAD: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
-        let payload: &mut [u8; BLOCK_SIZE] = unsafe { &mut PAYLOAD };
-        if blockdev::read_block(SLOT_START + i as u64, payload).is_err() {
-            commit_fail("recover slot read", next_seq as u64);
-            return false;
-        }
-        // Через bcache: последующие чтения увидят данные, flush_all()
-        // догонит диск. Повторное применение безопасно - пишется блок целиком.
-        if crate::bcache::write(bno as u64, payload).is_err() {
+        static PAYLOAD: crate::sync::TaskCell<[u8; BLOCK_SIZE]> =
+            crate::sync::TaskCell::new([0; BLOCK_SIZE]);
+        let ok = crate::sync::vfs_locked(|g| {
+            let payload = PAYLOAD.get(g);
+            blockdev::read_block(SLOT_START + i as u64, payload).is_ok()
+                && crate::bcache::write(bno as u64, payload).is_ok()
+        });
+        if !ok {
             commit_fail("recover apply", next_seq as u64);
             return false;
         }

@@ -1,4 +1,4 @@
-//! Вытесняющий SMP-планировщик задач (per-CPU current, общий TASKS под
+//! Вытесняющий SMP-планировщик задач (per-CPU current, общий tasks под
 //! глобальным локом; задачи ring 0 и ring 3 могут работать на разных CPU).
 //!
 //! Задача 0 — оболочка (shell), она создаётся в `init` и живёт всегда.
@@ -16,7 +16,7 @@
 //!     iretq
 //! ```
 //!
-//! `schedule()` — round-robin по массиву TASKS, работает с прерываниями
+//! `schedule()` — round-robin по массиву tasks, работает с прерываниями
 //! выключенными (внутри обработчика IRQ0) и НИКОГДА не аллоцирует память
 //! (иначе возможен дедлок с lock аллокатора, если задача была вытеснена
 //! посреди аллокации).
@@ -35,7 +35,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use crate::interrupts::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 use crate::paging::AddressSpace;
@@ -125,11 +125,18 @@ struct Task {
     stack: Box<[u8]>,
 }
 
-static mut TASKS: [Option<Task>; MAX_TASKS] = [
-    None, None, None, None, None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None,
-];
+static TASKS_CELL: crate::sync::Cell<[Option<Task>; MAX_TASKS], crate::sync::SchedLock> =
+    crate::sync::Cell::new([
+        None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None,
+    ]);
+
+/// Доступ к таблице задач под собственным локом планировщика: он не делится
+/// с аллокатором, ФС, сетью и драйверами.
+fn sched_locked_with<R>(f: impl FnOnce(&crate::sync::SyncGuard<'_, crate::sync::SchedLock>) -> R) -> R {
+    crate::sync::locked_with_kind::<crate::sync::SchedLock, R>(f)
+}
 
 /// Индекс текущей задачи этого CPU (NO_TASK — idle).
 #[inline]
@@ -162,31 +169,68 @@ static TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new
 static BOOT_ROOT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// Указатель на единственный экземпляр Vfs (устанавливается в init).
-static VFS_PTR: AtomicUsize = AtomicUsize::new(0);
+/// Единственный экземпляр Vfs: доступ только под VFS_LOCK.
+static VFS: crate::sync::Once<Vfs, VfsLockGuard<'static>> = crate::sync::Once::new();
 
 /// Сериализует доступ к VFS между шеллом, фоновыми задачами и ring3.
-pub static VFS_LOCK: VfsLock = VfsLock::new();
+pub static VFS_LOCK: VfsLock = VfsLock::named(1, task_rank::VFS, "vfs");
 
-/// Реентерабельный лок ядра, привязанный к задаче-владельцу.
+/// Реентерабельный sleepable-лок, привязанный к задаче-владельцу.
 ///
 /// Состояние и владелец живут в ОДНОМ атомике: младшие 32 бита — token
-/// владельца (PID + 1; 0 — свободен), старшие 32 — глубина рекурсии. Один
-/// атомик исключает гонку между «проверить владельца» и «изменить счётчик»,
-/// а также корректно представляет PID 0 (раньше 0 означал и «свободен», и
-/// владельца-задачу 0). Повторный захват той же задачей лишь увеличивает
-/// глубину, поэтому вложенные with_vfs() безопасны.
+/// владельца (PID + 1; 0 — свободен), старшие 32 — глубина рекурсии. Повторный
+/// захват той же задачей лишь увеличивает глубину.
+///
+/// Кроме взаимного исключения лок проверяет порядок захвата (lockdep) по
+/// таблице верхушек стека для каждой задачи: вложенный sleepable-лок должен
+/// иметь строго больший ранг, чем уже удержанный.
 pub struct TaskLock {
     state: AtomicUsize,
+    id: u16,
+    rank: u8,
+    name: &'static str,
 }
 
 const LOCK_OWNER_MASK: usize = 0xFFFF_FFFF;
 const LOCK_DEPTH_ONE: usize = 1usize << 32;
 
+/// Верхушка стека удержанных TaskLock'ов для каждого PID: (rank<<8)|id.
+static TASK_LOCK_TOP: [AtomicU16; MAX_TASKS] = [
+    AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0),
+    AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0),
+    AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0),
+    AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0),
+    AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0),
+    AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0),
+    AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0),
+    AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0),
+];
+
+/// Порядок захвата sleepable-локов: меньший ранг — внешний.
+pub mod task_rank {
+    pub const VFS: u8 = 10;
+    pub const DISK: u8 = 20;
+    pub const EHCI: u8 = 25;
+    pub const USB_CTRL: u8 = 30;
+    pub const NET_TX: u8 = 35;
+}
+
 impl TaskLock {
     pub const fn new() -> TaskLock {
         TaskLock {
             state: AtomicUsize::new(0),
+            id: 0,
+            rank: 0,
+            name: "task",
+        }
+    }
+
+    pub const fn named(id: u16, rank: u8, name: &'static str) -> TaskLock {
+        TaskLock {
+            state: AtomicUsize::new(0),
+            id,
+            rank,
+            name,
         }
     }
 
@@ -194,8 +238,25 @@ impl TaskLock {
         current_pid() + 1
     }
 
+    fn my_slot() -> usize {
+        current_pid().min(MAX_TASKS - 1)
+    }
+
+    fn is_violation(&self, prev: u16) -> bool {
+        if self.rank == 0 {
+            return false;
+        }
+        if prev == 0 {
+            return false;
+        }
+        let prev_rank = (prev >> 8) as u8;
+        let prev_id = prev & 0xFF;
+        prev_id != (self.id & 0xFF) && self.rank <= prev_rank
+    }
+
     pub fn try_lock(&self) -> Option<TaskLockGuard<'_>> {
         let me = Self::current_token();
+        let pid = Self::my_slot();
         loop {
             let cur = self.state.load(Ordering::Acquire);
             if cur == 0 {
@@ -204,7 +265,23 @@ impl TaskLock {
                     .compare_exchange(0, me | LOCK_DEPTH_ONE, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    return Some(TaskLockGuard { lock: self, me });
+                    let prev = TASK_LOCK_TOP[pid].load(Ordering::Relaxed);
+                    #[cfg(debug_assertions)]
+                    {
+                        if self.is_violation(prev) {
+                            crate::sync::lockdep_fail(self.name, self.rank, prev);
+                        }
+                    }
+                    TASK_LOCK_TOP[pid].store(
+                        ((self.rank as u16) << 8) | (self.id & 0xFF),
+                        Ordering::Relaxed,
+                    );
+                    return Some(TaskLockGuard {
+                        lock: self,
+                        me,
+                        prev_top: prev,
+                        first: true,
+                    });
                 }
                 continue;
             }
@@ -215,7 +292,12 @@ impl TaskLock {
                     .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    return Some(TaskLockGuard { lock: self, me });
+                    return Some(TaskLockGuard {
+                        lock: self,
+                        me,
+                        prev_top: 0,
+                        first: false,
+                    });
                 }
                 continue;
             }
@@ -223,13 +305,13 @@ impl TaskLock {
         }
     }
 
-    fn release(&self, me: usize) {
+    /// Освобождает один уровень; true — лок стал полностью свободен.
+    fn release(&self, me: usize) -> bool {
         loop {
             let cur = self.state.load(Ordering::Acquire);
             if cur == 0 || (cur & LOCK_OWNER_MASK) != me {
-                // Лок уже снят принудительно (kill/pause) и, возможно, занят
-                // другой задачей — guard не должен трогать чужой захват.
-                return;
+                // Лок уже передан другому владельцу после остановки задачи.
+                return false;
             }
             let depth = cur >> 32;
             let next = if depth <= 1 { 0 } else { cur - LOCK_DEPTH_ONE };
@@ -238,7 +320,7 @@ impl TaskLock {
                 .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return;
+                return depth <= 1;
             }
         }
     }
@@ -254,11 +336,55 @@ impl TaskLock {
         }
     }
 
-    /// Снимает лок ПРИНУДИТЕЛЬНО, игнорируя владельца. Вызов оправдан только
-    /// для задачи, которая больше не снимет лок сама (убита/приостановлена
-    /// до входа в VFS-операцию).
-    pub unsafe fn force_unlock(&self) {
-        self.state.store(0, Ordering::Release);
+    /// Забирает лок у остановленной (quiesced) задачи, атомарно меняя
+    /// владельца, поэтому между «отобрать» и «отпустить/восстановить» никто
+    /// посторонний не может войти в критическую секцию.
+    ///
+    /// SAFETY: задача `pid` не выполняется ни на одном CPU, не находится
+    /// внутри VFS-транзакции и не имеет DMA-команды в полёте; вызывающий
+    /// отвечает за отмену/сброс её операции.
+    pub unsafe fn take_over_quiesced(&'static self, pid: usize) -> Option<TaskLockGuard<'static>> {
+        let old = pid + 1;
+        let me = Self::current_token();
+        if old == me || pid >= MAX_TASKS {
+            return None;
+        }
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if cur == 0 || (cur & LOCK_OWNER_MASK) != old {
+                return None;
+            }
+            if self
+                .state
+                .compare_exchange(cur, me | LOCK_DEPTH_ONE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                TASK_LOCK_TOP[pid].store(0, Ordering::Relaxed);
+                let my = Self::my_slot();
+                let prev = TASK_LOCK_TOP[my].load(Ordering::Relaxed);
+                TASK_LOCK_TOP[my].store(
+                    ((self.rank as u16) << 8) | (self.id & 0xFF),
+                    Ordering::Relaxed,
+                );
+                return Some(TaskLockGuard {
+                    lock: self,
+                    me,
+                    prev_top: prev,
+                    first: true,
+                });
+            }
+        }
+    }
+
+    /// Освобождает лок остановленной задачи. SAFETY: см. `take_over_quiesced`.
+    pub unsafe fn reclaim_quiesced(&'static self, pid: usize) -> bool {
+        match self.take_over_quiesced(pid) {
+            Some(g) => {
+                drop(g);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Захват с уступкой CPU: если лок занят другой задачей, ждём тик (hlt),
@@ -266,9 +392,7 @@ impl TaskLock {
     /// загрузка/паника) крутимся на spin_loop, чтобы не уснуть навсегда.
     pub fn acquire(&'static self) -> TaskLockGuard<'static> {
         loop {
-            if let Some(g) =
-                crate::sync::locked(|| self.try_lock())
-            {
+            if let Some(g) = x86_64::instructions::interrupts::without_interrupts(|| self.try_lock()) {
                 return g;
             }
             if x86_64::instructions::interrupts::are_enabled() {
@@ -286,11 +410,17 @@ pub struct TaskLockGuard<'a> {
     lock: &'a TaskLock,
     /// Token владельца, под которым лок был взят: по нему идёт CAS при drop.
     me: usize,
+    prev_top: u16,
+    first: bool,
 }
 
 impl Drop for TaskLockGuard<'_> {
     fn drop(&mut self) {
-        self.lock.release(self.me);
+        let freed = self.lock.release(self.me);
+        if self.first && freed {
+            let slot = TaskLock::my_slot();
+            TASK_LOCK_TOP[slot].store(self.prev_top, Ordering::Relaxed);
+        }
     }
 }
 
@@ -412,12 +542,13 @@ pub fn init() {
     let name = String::from("shell");
     let stack = vec![0u8; STACK_SIZE].into_boxed_slice();
     let kernel_stack_top = stack.as_ptr() as usize + STACK_SIZE;
-    unsafe {
+    sched_locked_with(|__g| unsafe {
+        let tasks = TASKS_CELL.get(__g);
         BOOT_ROOT.store(
             x86_64::registers::control::Cr3::read().0.start_address().as_u64(),
             Ordering::SeqCst,
         );
-        TASKS[0] = Some(Task {
+        tasks[0] = Some(Task {
             name,
             state: TaskState::Running,
             ticks: 0,
@@ -442,33 +573,32 @@ pub fn init() {
         let cpu = crate::smp::current_cpu();
         let pc = crate::smp::percpu_ptr(cpu);
         (*pc).current = 0;
-        let t: &mut Task = TASKS[0].as_mut().unwrap();
+        let t: &mut Task = tasks[0].as_mut().unwrap();
         (*pc).current_save_slot = core::ptr::addr_of_mut!(t.saved_rsp) as *mut usize as u64;
         (*pc).syscall_kstack = kernel_stack_top as u64;
         (*pc).slice_ticks = 0;
-    }
+    });
 }
 
-/// Устанавливает глобальный указатель на Vfs (вызывается до включения таймера).
-pub fn set_vfs(vfs: &mut Vfs) {
-    VFS_PTR.store(vfs as *mut Vfs as usize, Ordering::SeqCst);
+/// Передаёт единственный экземпляр Vfs ядру (вызывается до включения таймера).
+pub fn set_vfs(vfs: Vfs) {
+    let _ = VFS.init(vfs);
 }
 
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::SeqCst)
 }
 
-/// Сырой указатель на общий Vfs без захвата лока. Обращаться к нему можно
-/// только внутри уже взятого VFS_LOCK; долгоживущих `&mut Vfs` у шеллов и
-/// рабочих столов больше нет (H-5/H-10).
-pub fn vfs_ptr() -> *mut Vfs {
-    VFS_PTR.load(Ordering::SeqCst) as *mut Vfs
+/// Готова ли файловая система к работе (до монтирования Vfs ещё нет).
+pub fn vfs_ready() -> bool {
+    VFS.is_ready()
 }
 
 /// Сбрасывает/выставляет флаг отказа по правам текущей задачи.
 pub fn set_denied(flag: bool) {
-    crate::sync::locked(|| unsafe {
-        if let Some(t) = TASKS
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        if let Some(t) = tasks
             .get_mut(cur_task())
             .and_then(|t| t.as_mut())
         {
@@ -479,8 +609,9 @@ pub fn set_denied(flag: bool) {
 
 /// Отказала ли последняя VFS-операция текущей задачи по правам.
 pub fn is_denied() -> bool {
-    crate::sync::locked(|| unsafe {
-        TASKS
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        tasks
             .get(cur_task())
             .and_then(|t| t.as_ref())
             .map(|t| t.denied)
@@ -491,8 +622,9 @@ pub fn is_denied() -> bool {
 /// PID текущей (выполняющейся) задачи. Для диагностики (print в задачах).
 /// uid текущей задачи: она же работает с файлами от этого пользователя.
 pub fn current_uid() -> u16 {
-    crate::sync::locked(|| unsafe {
-        TASKS.get(cur_task())
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        tasks.get(cur_task())
             .and_then(|t| t.as_ref())
             .map(|t| t.uid)
             .unwrap_or(crate::user::ROOT_UID)
@@ -503,8 +635,9 @@ pub fn current_uid() -> u16 {
 /// проверки пароля (`sys_auth`) и при входе в систему. Из ring 3 напрямую
 /// недостижимо - отдельного setuid в ABI нет намеренно.
 pub fn set_current_uid(uid: u16) {
-    crate::sync::locked(|| unsafe {
-        if let Some(t) = TASKS
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        if let Some(t) = tasks
             .get_mut(cur_task())
             .and_then(|t| t.as_mut())
         {
@@ -517,8 +650,9 @@ pub fn set_current_uid(uid: u16) {
 /// спавнятся после входа и должны работать от того же пользователя, что и
 /// основной, а не от root.
 pub fn set_uid(pid: usize, uid: u16) -> bool {
-    crate::sync::locked(|| unsafe {
-        match TASKS.get_mut(pid).and_then(|t| t.as_mut()) {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        match tasks.get_mut(pid).and_then(|t| t.as_mut()) {
             Some(t) => {
                 t.uid = uid;
                 true
@@ -533,8 +667,9 @@ pub fn set_uid(pid: usize, uid: u16) -> bool {
 /// а не запущенного им ребёнка.
 pub fn wait_for(pid: usize) {
     loop {
-        let done = crate::sync::locked(|| unsafe {
-            match TASKS.get(pid).and_then(|t| t.as_ref()) {
+        let done = sched_locked_with(|__g| {
+            let tasks = TASKS_CELL.get(__g);
+            match tasks.get(pid).and_then(|t| t.as_ref()) {
                 None => true,
                 Some(t) => t.state == TaskState::Finished,
             }
@@ -556,9 +691,10 @@ pub fn current_pid() -> usize {
 }
 
 pub fn current_tty() -> u16 {
-    crate::sync::locked(|| unsafe {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
-        TASKS.get(cur)
+        tasks.get(cur)
             .and_then(|t| t.as_ref())
             .map_or(crate::tty::TTY_NONE, |t| t.tty)
     })
@@ -570,16 +706,18 @@ pub fn current_tty_opt() -> Option<u16> {
 }
 
 pub fn task_tty(pid: usize) -> u16 {
-    crate::sync::locked(|| unsafe {
-        TASKS.get(pid)
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        tasks.get(pid)
             .and_then(|t| t.as_ref())
             .map_or(crate::tty::TTY_NONE, |t| t.tty)
     })
 }
 
 pub fn set_task_tty(pid: usize, tty: u16) -> bool {
-    crate::sync::locked(|| unsafe {
-        match TASKS.get_mut(pid).and_then(|t| t.as_mut()) {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        match tasks.get_mut(pid).and_then(|t| t.as_mut()) {
             Some(t) => {
                 t.tty = tty;
                 true
@@ -591,20 +729,21 @@ pub fn set_task_tty(pid: usize, tty: u16) -> bool {
 
 /// Число активных задач (для sysinfo/meminfo).
 pub fn task_count() -> usize {
-    crate::sync::locked(|| unsafe { TASKS.iter().filter(|s| s.is_some()).count() })
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g); tasks.iter().filter(|s| s.is_some()).count() })
 }
 
 /// Сколько задач готово к запуску (размер очереди готовых, как load average
 /// в Linux). Считаем все, кроме текущей: она уже выполняется.
 pub fn ready_count() -> usize {
-    crate::sync::locked(|| {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
-        unsafe {
-            TASKS.iter()
-                .enumerate()
-                .filter(|(i, s)| *i != cur && s.as_ref().map_or(false, |t| t.state == TaskState::Ready))
-                .count()
-        }
+        tasks
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != cur && s.as_ref().map_or(false, |t| t.state == TaskState::Ready))
+            .count()
     })
 }
 
@@ -622,7 +761,7 @@ pub fn vfs_lock() -> VfsLockGuard<'static> {
 /// (зависла/убита), шелл обязан остаться отзывчивым, чтобы её можно было
 /// `kill`'нуть (CRITICAL-3).
 pub fn try_vfs_lock() -> Option<VfsLockGuard<'static>> {
-    crate::sync::locked(|| VFS_LOCK.try_lock())
+    x86_64::instructions::interrupts::without_interrupts(|| VFS_LOCK.try_lock())
 }
 
 /// Отмечает, что текущая задача находится внутри with_vfs. Пока счётчик
@@ -631,9 +770,10 @@ struct VfsOpGuard;
 
 impl VfsOpGuard {
     fn new() -> Self {
-        crate::sync::locked(|| unsafe {
+        sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
             let cur = cur_task();
-            if let Some(t) = TASKS.get_mut(cur).and_then(|t| t.as_mut()) {
+            if let Some(t) = tasks.get_mut(cur).and_then(|t| t.as_mut()) {
                 t.vfs_op = t.vfs_op.saturating_add(1);
             }
         });
@@ -643,9 +783,10 @@ impl VfsOpGuard {
 
 impl Drop for VfsOpGuard {
     fn drop(&mut self) {
-        crate::sync::locked(|| unsafe {
+        sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
             let cur = cur_task();
-            if let Some(t) = TASKS.get_mut(cur).and_then(|t| t.as_mut()) {
+            if let Some(t) = tasks.get_mut(cur).and_then(|t| t.as_mut()) {
                 t.vfs_op = t.vfs_op.saturating_sub(1);
             }
         });
@@ -654,10 +795,9 @@ impl Drop for VfsOpGuard {
 
 /// Выполняет `f` с доступом к VFS (внутри реентерабельного лока).
 pub fn with_vfs<R>(f: impl FnOnce(&mut Vfs) -> R) -> R {
-    let _g = vfs_lock_yield();
+    let g = vfs_lock_yield();
     let _op = VfsOpGuard::new();
-    let ptr = VFS_PTR.load(Ordering::SeqCst);
-    let vfs = unsafe { &mut *(ptr as *mut Vfs) };
+    let vfs = VFS.get(&g).expect("VFS is not initialized");
     f(vfs)
 }
 
@@ -671,8 +811,9 @@ fn wait_vfs_op_done(pid: usize) {
         return;
     }
     loop {
-        let busy = crate::sync::locked(|| unsafe {
-            TASKS
+        let busy = sched_locked_with(|__g| {
+            let tasks = TASKS_CELL.get(__g);
+            tasks
                 .get(pid)
                 .and_then(|t| t.as_ref())
                 .map_or(false, |t| {
@@ -725,14 +866,16 @@ fn spawn_flagged(name: &str, entry: Box<dyn FnOnce()>, suspended: bool) -> Optio
 }
 
 fn spawn_inner(name: &str, entry: Box<dyn FnOnce()>, suspended: bool) -> Option<usize> {
-    let (parent, tty) = crate::sync::locked(|| unsafe {
+    let (parent, tty) = sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
-        TASKS.get(cur)
+        tasks.get(cur)
             .and_then(|t| t.as_ref())
             .map_or((0, crate::tty::TTY_NONE), |t| (cur, t.tty))
     });
-    let idx = crate::sync::locked(|| unsafe {
-        (1..MAX_TASKS).find(|&i| TASKS[i].is_none())
+    let idx = sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        (1..MAX_TASKS).find(|&i| tasks[i].is_none())
     })?;
 
     let name_owned = String::from(name);
@@ -798,11 +941,12 @@ fn spawn_inner(name: &str, entry: Box<dyn FnOnce()>, suspended: bool) -> Option<
         stack,
     };
 
-    crate::sync::locked(|| unsafe {
-        if TASKS[idx].is_some() {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        if tasks[idx].is_some() {
             return None;
         }
-        TASKS[idx] = Some(task);
+        tasks[idx] = Some(task);
         Some(idx)
     })
 }
@@ -859,15 +1003,17 @@ fn spawn_user_inner(
     uid: u16,
     tty_override: Option<u16>,
 ) -> Option<usize> {
-    let (parent, inherited_tty) = crate::sync::locked(|| unsafe {
+    let (parent, inherited_tty) = sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
-        TASKS.get(cur)
+        tasks.get(cur)
             .and_then(|t| t.as_ref())
             .map_or((0, crate::tty::TTY_NONE), |t| (cur, t.tty))
     });
     let tty = tty_override.unwrap_or(inherited_tty);
-    let idx = crate::sync::locked(|| unsafe {
-        (1..MAX_TASKS).find(|&i| TASKS[i].is_none())
+    let idx = sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        (1..MAX_TASKS).find(|&i| tasks[i].is_none())
     })?;
 
     let name_owned = String::from(name);
@@ -938,22 +1084,24 @@ fn spawn_user_inner(
         stack,
     };
 
-    crate::sync::locked(|| unsafe {
-        if TASKS[idx].is_some() {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        if tasks[idx].is_some() {
             if let Some(mut s) = task.space.take() {
                 crate::paging::destroy_address_space(&mut s);
             }
             return None;
         }
-        TASKS[idx] = Some(task);
+        tasks[idx] = Some(task);
         Some(idx)
     })
 }
 
 /// Свободен ли слот для новой задачи (до создания адресного пространства).
 pub fn slot_free() -> bool {
-    crate::sync::locked(|| unsafe {
-        (1..MAX_TASKS).any(|i| TASKS[i].is_none())
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        (1..MAX_TASKS).any(|i| tasks[i].is_none())
     })
 }
 
@@ -973,8 +1121,9 @@ fn wait_off_cpu(pid: usize) {
         return;
     }
     loop {
-        let on = crate::sync::locked(|| unsafe {
-            TASKS
+        let on = sched_locked_with(|__g| {
+            let tasks = TASKS_CELL.get(__g);
+            tasks
                 .get(pid)
                 .and_then(|t| t.as_ref())
                 .map_or(false, |t| t.on_cpu >= 0)
@@ -987,6 +1136,24 @@ fn wait_off_cpu(pid: usize) {
         }
         crate::halt::hlt();
     }
+}
+
+/// Возвращает системе device TaskLock'и, которые могла удержать остановленная
+/// задача, затем освобождает DISK_LOCK с восстановлением контроллера. Порядок
+/// inner -> outer соответствует иерархии task_rank.
+fn reclaim_device_locks(pid: usize) {
+    unsafe {
+        if crate::net::reclaim_lock(pid) {
+            crate::vga::serial_write_atomic("[sched] reclaimed NET_TX from stopped task\n");
+        }
+        if crate::usb::reclaim_lock(pid) {
+            crate::vga::serial_write_atomic("[sched] reclaimed USB_CTRL from stopped task\n");
+        }
+        if crate::ehci::reclaim_lock(pid) {
+            crate::vga::serial_write_atomic("[sched] reclaimed EHCI from stopped task\n");
+        }
+    }
+    crate::blockdev::force_release(pid);
 }
 
 pub fn kill(pid: usize) -> bool {
@@ -1002,8 +1169,9 @@ pub fn kill(pid: usize) -> bool {
     let _f = FreezeGuard::new();
     // Останавливаем выбор жертвы планировщиком, затем ждём, пока её CPU
     // переключится на другую задачу (стек/CR3/PCI-операции уже не в работе).
-    let marked = crate::sync::locked(|| unsafe {
-        match TASKS.get_mut(pid).and_then(|t| t.as_mut()) {
+    let marked = sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        match tasks.get_mut(pid).and_then(|t| t.as_mut()) {
             Some(t) => {
                 t.suspended = true;
                 t.state = TaskState::Blocked;
@@ -1017,13 +1185,15 @@ pub fn kill(pid: usize) -> bool {
         return false;
     }
     wait_off_cpu(pid);
-    if VFS_LOCK.holder() == Some(pid) {
-        unsafe { VFS_LOCK.force_unlock(); }
-        crate::vga::serial_write_atomic("[kill] VFS_LOCK held by target; forced release\n");
+    reclaim_device_locks(pid);
+    if unsafe { VFS_LOCK.reclaim_quiesced(pid) } {
+        crate::vga::serial_write_atomic("[kill] VFS_LOCK held by stopped target; reclaimed\n");
     }
-    crate::blockdev::force_release(pid);
-    let removed = crate::sync::locked(|| unsafe { TASKS[pid].take() });
+    let removed = sched_locked_with(|__g| TASKS_CELL.get(__g)[pid].take());
     let existed = removed.is_some();
+    if existed {
+        TASK_LOCK_TOP[pid].store(0, Ordering::Relaxed);
+    }
     if existed {
         crate::fd::clear(pid);
         crate::audio::stream_clear(pid);
@@ -1049,13 +1219,15 @@ pub fn reap(pid: usize) -> bool {
     let _f = FreezeGuard::new();
     wait_off_cpu(pid);
     crate::net::close_sockets_of(pid);
-    if VFS_LOCK.holder() == Some(pid) {
-        unsafe { VFS_LOCK.force_unlock(); }
-        crate::vga::serial_write_atomic("[reap] VFS_LOCK held by reaped task; forced release\n");
+    reclaim_device_locks(pid);
+    if unsafe { VFS_LOCK.reclaim_quiesced(pid) } {
+        crate::vga::serial_write_atomic("[reap] VFS_LOCK held by stopped task; reclaimed\n");
     }
-    crate::blockdev::force_release(pid);
-    let removed = crate::sync::locked(|| unsafe { TASKS[pid].take() });
+    let removed = sched_locked_with(|__g| TASKS_CELL.get(__g)[pid].take());
     let existed = removed.is_some();
+    if existed {
+        TASK_LOCK_TOP[pid].store(0, Ordering::Relaxed);
+    }
     if existed {
         crate::fd::clear(pid);
         crate::audio::stream_clear(pid);
@@ -1073,8 +1245,9 @@ pub fn reap(pid: usize) -> bool {
 
 /// Код возврата завершившейся задачи. None — слот уже освобождён (reap/kill).
 pub fn exit_code_of(pid: usize) -> Option<i32> {
-    crate::sync::locked(|| unsafe {
-        TASKS.get(pid)
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        tasks.get(pid)
             .and_then(|t| t.as_ref())
             .filter(|t| t.state == TaskState::Finished)
             .map(|t| t.exit_code)
@@ -1083,8 +1256,9 @@ pub fn exit_code_of(pid: usize) -> Option<i32> {
 
 /// (код возврата, строка курсора, колонка) задачи — до её reap.
 pub fn exit_status_of(pid: usize) -> Option<(i32, i32, i32)> {
-    crate::sync::locked(|| unsafe {
-        TASKS.get(pid).and_then(|t| t.as_ref()).map(|t| {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        tasks.get(pid).and_then(|t| t.as_ref()).map(|t| {
             (t.exit_code, t.exit_row, t.exit_col)
         })
     })
@@ -1092,9 +1266,10 @@ pub fn exit_status_of(pid: usize) -> Option<(i32, i32, i32)> {
 
 /// Сохраняет код возврата/позицию курсора текущей задачи перед Finished.
 pub fn set_current_exit_status(code: i32, row: i32, col: i32) {
-    crate::sync::locked(|| unsafe {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
-        if let Some(t) = TASKS.get_mut(cur).and_then(|t| t.as_mut()) {
+        if let Some(t) = tasks.get_mut(cur).and_then(|t| t.as_mut()) {
             t.exit_code = code;
             t.exit_row = row;
             t.exit_col = col;
@@ -1104,9 +1279,10 @@ pub fn set_current_exit_status(code: i32, row: i32, col: i32) {
 
 /// Совместимость: только код возврата.
 pub fn set_current_exit_code(code: i32) {
-    let (row, col) = crate::sync::locked(|| unsafe {
+    let (row, col) = sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
-        TASKS.get(cur).and_then(|t| t.as_ref())
+        tasks.get(cur).and_then(|t| t.as_ref())
             .map_or((-1, 0), |t| (t.exit_row, t.exit_col))
     });
     set_current_exit_status(code, row, col);
@@ -1114,8 +1290,9 @@ pub fn set_current_exit_code(code: i32) {
 
 /// Жива ли задача (не Finished и слот не освобождён).
 pub fn task_alive(pid: usize) -> bool {
-    crate::sync::locked(|| unsafe {
-        TASKS.get(pid)
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        tasks.get(pid)
             .and_then(|t| t.as_ref())
             .map_or(false, |t| t.state != TaskState::Finished)
     })
@@ -1138,8 +1315,9 @@ pub fn task_alive(pid: usize) -> bool {
 pub fn wait_for_polled(pid: usize, poll: fn(usize) -> bool) -> bool {
     let mut interrupted = false;
     loop {
-        let done = crate::sync::locked(|| unsafe {
-            match TASKS.get(pid).and_then(|t| t.as_ref()) {
+        let done = sched_locked_with(|__g| {
+            let tasks = TASKS_CELL.get(__g);
+            match tasks.get(pid).and_then(|t| t.as_ref()) {
                 None => true,
                 Some(t) => t.state == TaskState::Finished,
             }
@@ -1179,8 +1357,9 @@ pub fn wait_for_polled(pid: usize, poll: fn(usize) -> bool) -> bool {
 /// если лок к тому моменту уже заняли другие (см. `TaskLock::release`).
 pub fn pause(pid: usize) -> bool {
     wait_vfs_op_done(pid);
-    let ok = crate::sync::locked(|| unsafe {
-        match TASKS.get_mut(pid).and_then(|t| t.as_mut()) {
+    let ok = sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        match tasks.get_mut(pid).and_then(|t| t.as_mut()) {
             Some(t) => {
                 t.suspended = true;
                 true
@@ -1193,10 +1372,9 @@ pub fn pause(pid: usize) -> bool {
     }
     if pid != cur_task() {
         wait_off_cpu(pid);
-        crate::blockdev::force_release(pid);
-        if VFS_LOCK.holder() == Some(pid) {
-            unsafe { VFS_LOCK.force_unlock(); }
-            crate::vga::serial_write_atomic("[pause] VFS_LOCK held by target; forced release\n");
+        reclaim_device_locks(pid);
+        if unsafe { VFS_LOCK.reclaim_quiesced(pid) } {
+            crate::vga::serial_write_atomic("[pause] VFS_LOCK held by stopped target; reclaimed\n");
         }
     }
     true
@@ -1207,8 +1385,9 @@ pub fn pause(pid: usize) -> bool {
 /// было), возвращается в ротацию. Спящая с wake_tick == 0 — тоже: шелл
 /// рабочего стола после `pause` лежит именно в таком состоянии.
 pub fn resume(pid: usize) -> bool {
-    crate::sync::locked(|| unsafe {
-        match TASKS.get_mut(pid).and_then(|t| t.as_mut()) {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        match tasks.get_mut(pid).and_then(|t| t.as_mut()) {
             Some(t) => {
                 t.suspended = false;
                 if (t.state == TaskState::Running || t.state == TaskState::Blocked)
@@ -1231,13 +1410,14 @@ pub fn resume(pid: usize) -> bool {
 /// процессор впрок и откладывало все события — включая мышь и клавиатуру —
 /// до следующего тика.
 pub fn others_ready() -> bool {
-    crate::sync::locked(|| unsafe {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
         for i in 0..MAX_TASKS {
             if i == cur {
                 continue;
             }
-            if let Some(t) = TASKS[i].as_ref() {
+            if let Some(t) = tasks[i].as_ref() {
                 if t.state == TaskState::Ready && !t.suspended && t.on_cpu < 0 {
                     return true;
                 }
@@ -1255,9 +1435,10 @@ pub fn others_ready() -> bool {
 /// Вызывается и из syscall-пути (SYS_HLT/SYS_SLEEP), где дальше идёт
 /// переключение через `schedule`, и из `sleep_until` (kernel-задачи).
 pub fn block_until_tick(target: u64) {
-    crate::sync::locked(|| unsafe {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
-        if let Some(t) = TASKS.get_mut(cur).and_then(|t| t.as_mut()) {
+        if let Some(t) = tasks.get_mut(cur).and_then(|t| t.as_mut()) {
             if t.state == TaskState::Running {
                 t.state = TaskState::Blocked;
             }
@@ -1280,9 +1461,10 @@ pub fn sleep_until(target: u64) {
 /// Вызывается из диспетчера `exit()` и из обработчика user-исключений.
 /// Дальше asm (`syscall`/фолт-путь) переключается на следующую задачу.
 pub fn exit_current() {
-    crate::sync::locked(|| unsafe {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
-        if let Some(t) = TASKS.get_mut(cur).and_then(|t| t.as_mut()) {
+        if let Some(t) = tasks.get_mut(cur).and_then(|t| t.as_mut()) {
             if t.state != TaskState::Finished {
                 t.state = TaskState::Finished;
             }
@@ -1345,10 +1527,11 @@ pub struct ProcInfo {
 /// Внутри критической секции не аллоцирует (out резервируется заранее).
 pub fn list(out: &mut Vec<ProcInfo>) {
     out.reserve(MAX_TASKS);
-    crate::sync::locked(|| unsafe {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         out.clear();
         for i in 0..MAX_TASKS {
-            if let Some(t) = TASKS[i].as_ref() {
+            if let Some(t) = tasks[i].as_ref() {
                 let mut name = [0u8; 32];
                 let b = t.name.as_bytes();
                 let n = b.len().min(31);
@@ -1369,15 +1552,17 @@ pub fn list(out: &mut Vec<ProcInfo>) {
 /// Текущее состояние задачи по PID (для init-супервизора). Не аллоцирует.
 /// None — задача отсутствует (убита или не существовала).
 pub fn task_state(pid: usize) -> Option<TaskState> {
-    crate::sync::locked(|| unsafe {
-        TASKS.get(pid).and_then(|t| t.as_ref()).map(|t| t.state)
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        tasks.get(pid).and_then(|t| t.as_ref()).map(|t| t.state)
     })
 }
 
 /// uid задачи по PID. Не аллоцирует. None — задача отсутствует.
 pub fn task_uid(pid: usize) -> Option<u16> {
-    crate::sync::locked(|| unsafe {
-        TASKS.get(pid).and_then(|t| t.as_ref()).map(|t| t.uid)
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        tasks.get(pid).and_then(|t| t.as_ref()).map(|t| t.uid)
     })
 }
 
@@ -1386,8 +1571,9 @@ pub fn task_uid(pid: usize) -> Option<u16> {
 /// взять ссылку на слот текущей задачи.
 pub fn current_space_mut<R>(f: impl FnOnce(&mut AddressSpace) -> R) -> Option<R> {
     let cur = cur_task();
-    let ptr = crate::sync::locked(|| unsafe {
-        let t = TASKS.get_mut(cur)?.as_mut()?;
+    let ptr = sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        let t = tasks.get_mut(cur)?.as_mut()?;
         t.space.as_mut().map(|s| s as *mut AddressSpace)
     })?;
     Some(f(unsafe { &mut *ptr }))
@@ -1401,8 +1587,9 @@ pub fn current_name() -> [u8; 32] {
         buf[..4].copy_from_slice(b"idle");
         return buf;
     }
-    crate::sync::locked(|| unsafe {
-        if let Some(t) = TASKS.get(cur).and_then(|t| t.as_ref()) {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
+        if let Some(t) = tasks.get(cur).and_then(|t| t.as_ref()) {
             let b = t.name.as_bytes();
             let n = b.len().min(31);
             buf[..n].copy_from_slice(&b[..n]);
@@ -1415,14 +1602,14 @@ pub fn current_name() -> [u8; 32] {
 /// (спавн, WAL) нужно не быть вытесненными на этом CPU, но остальные CPU
 /// продолжают работать и обрабатывать прерывания.
 pub fn freeze() {
-    crate::sync::locked(|| {
+    x86_64::instructions::interrupts::without_interrupts(|| {
         let pc = crate::smp::percpu_mut();
         pc.frozen = pc.frozen.saturating_add(1);
     });
 }
 
 pub fn unfreeze() {
-    crate::sync::locked(|| {
+    x86_64::instructions::interrupts::without_interrupts(|| {
         let pc = crate::smp::percpu_mut();
         pc.frozen = pc.frozen.saturating_sub(1);
     });
@@ -1450,8 +1637,7 @@ impl Drop for FreezeGuard {
 /// на старом стеке, другой CPU не может увидеть on_cpu = -1 и освободить его.
 #[no_mangle]
 extern "C" fn schedule(is_timer: usize) -> usize {
-    let guard = crate::sync::kernel_lock();
-    core::mem::forget(guard);
+    let guard = crate::sync::SchedLock::lock();
     let cpu = crate::smp::current_cpu();
     // Глобальные тики ведёт только LAPIC-таймер CPU0; syscall-выход из
     // schedule() (block/sleep/exit) и таймеры остальных CPU часы не двигают.
@@ -1461,6 +1647,8 @@ extern "C" fn schedule(is_timer: usize) -> usize {
     let ticks = TICKS.load(Ordering::SeqCst);
     let pc = crate::smp::percpu_ptr(cpu);
 
+    let ret = (|| -> usize {
+    let tasks = TASKS_CELL.get(&guard);
     unsafe {
         // Статистика загрузки per-CPU для /bin/top: считаем только тики
         // LAPIC-таймера, а не выходы из syscall. Занят = текущая задача
@@ -1470,7 +1658,7 @@ extern "C" fn schedule(is_timer: usize) -> usize {
             let cur0 = (*pc).current;
             if cur0 != NO_TASK
                 && cur0 < MAX_TASKS
-                && TASKS
+                && tasks
                     .get(cur0)
                     .and_then(|t| t.as_ref())
                     .map_or(false, |t| t.state == TaskState::Running)
@@ -1481,7 +1669,7 @@ extern "C" fn schedule(is_timer: usize) -> usize {
         if (*pc).frozen != 0 {
             let cur = (*pc).current;
             if cur != NO_TASK && cur < MAX_TASKS {
-                if let Some(t) = TASKS.get_mut(cur).and_then(|t| t.as_mut()) {
+                if let Some(t) = tasks.get_mut(cur).and_then(|t| t.as_mut()) {
                     t.ticks += 1;
                     return t.saved_rsp;
                 }
@@ -1492,7 +1680,7 @@ extern "C" fn schedule(is_timer: usize) -> usize {
         let cur = (*pc).current;
         let mut cur_was_running = false;
         if cur != NO_TASK && cur < MAX_TASKS {
-            if let Some(t) = TASKS.get_mut(cur).and_then(|t| t.as_mut()) {
+            if let Some(t) = tasks.get_mut(cur).and_then(|t| t.as_mut()) {
                 t.on_cpu = -1;
                 if t.state == TaskState::Running {
                     cur_was_running = true;
@@ -1504,7 +1692,7 @@ extern "C" fn schedule(is_timer: usize) -> usize {
         }
 
         for i in 0..MAX_TASKS {
-            if let Some(t) = TASKS[i].as_mut() {
+            if let Some(t) = tasks[i].as_mut() {
                 if t.state == TaskState::Blocked
                     && t.wake_tick != 0
                     && t.wake_tick <= ticks
@@ -1520,7 +1708,7 @@ extern "C" fn schedule(is_timer: usize) -> usize {
         let cur_can_keep = cur != NO_TASK
             && cur < MAX_TASKS
             && cur_was_running
-            && TASKS
+            && tasks
                 .get(cur)
                 .and_then(|t| t.as_ref())
                 .map_or(false, |t| t.state == TaskState::Ready && !t.suspended && t.on_cpu < 0);
@@ -1536,7 +1724,7 @@ extern "C" fn schedule(is_timer: usize) -> usize {
             };
             for step in 1..=MAX_TASKS {
                 let idx = (start + step) % MAX_TASKS;
-                if let Some(t) = TASKS[idx].as_ref() {
+                if let Some(t) = tasks[idx].as_ref() {
                     if t.state == TaskState::Ready && !t.suspended && t.on_cpu < 0 {
                         next = idx;
                         break;
@@ -1547,7 +1735,7 @@ extern "C" fn schedule(is_timer: usize) -> usize {
 
         if next != NO_TASK {
             (*pc).current = next;
-            let t = TASKS[next].as_mut().unwrap();
+            let t = tasks[next].as_mut().unwrap();
             {
                 let base = t.stack.as_ptr() as usize;
                 let len = t.stack.len();
@@ -1582,6 +1770,9 @@ extern "C" fn schedule(is_timer: usize) -> usize {
             (*pc).idle_rsp as usize
         }
     }
+    })();
+    core::mem::forget(guard);
+    ret
 }
 
 unsafe fn switch_to_idle(pc: *mut crate::smp::PerCpu) {
@@ -1622,9 +1813,10 @@ extern "C" fn task_start(ptr: usize) {
     let tc = unsafe { &mut *(ptr as *mut TaskClosure) };
     let f = tc.0.take().expect("task closure already taken");
     f();
-    crate::sync::locked(|| unsafe {
+    sched_locked_with(|__g| {
+        let tasks = TASKS_CELL.get(__g);
         let cur = cur_task();
-        if let Some(t) = TASKS.get_mut(cur).and_then(|t| t.as_mut()) {
+        if let Some(t) = tasks.get_mut(cur).and_then(|t| t.as_mut()) {
             if t.state == TaskState::Running {
                 t.state = TaskState::Finished;
             }

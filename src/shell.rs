@@ -122,7 +122,7 @@ pub fn panic_flush() {
 
 /// Текущий cwd под VFS_LOCK; None, если VFS ещё не установлен.
 fn current_pwd() -> Option<alloc::string::String> {
-    if crate::scheduler::vfs_ptr().is_null() {
+    if !crate::scheduler::vfs_ready() {
         None
     } else {
         Some(crate::scheduler::with_vfs(|vfs| vfs.pwd()))

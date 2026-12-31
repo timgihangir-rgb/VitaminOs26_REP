@@ -35,7 +35,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const POOL_BYTES: usize = 32;
 
-static mut POOL: [u8; POOL_BYTES] = [0; POOL_BYTES];
+static POOL: crate::sync::Cell<[u8; POOL_BYTES]> = crate::sync::Cell::new([0; POOL_BYTES]);
 static SEEDED: AtomicBool = AtomicBool::new(false);
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -91,23 +91,22 @@ pub fn init() {
         }
     }
 
-    unsafe {
-        POOL.copy_from_slice(&h);
-    }
+    crate::sync::locked_with(|g| POOL.get(g).copy_from_slice(&h));
 }
 
 /// Дополнительная энтропия от внешнего события (клавиатура, прерывание
 /// сети, диск). Дешёвая, можно звать часто. Не блокируется.
 pub fn add_entropy(bytes: &[u8]) {
     init();
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with(|g| {
+        let pool = POOL.get(g);
         let mut buf = [0u8; POOL_BYTES + 64 + 16];
-        buf[..POOL_BYTES].copy_from_slice(&POOL);
+        buf[..POOL_BYTES].copy_from_slice(pool);
         let n = bytes.len().min(64);
         buf[POOL_BYTES..POOL_BYTES + n].copy_from_slice(&bytes[..n]);
         buf[POOL_BYTES + n..POOL_BYTES + n + 8].copy_from_slice(&rdtsc().to_le_bytes());
         let new = sha256::hash(&buf[..POOL_BYTES + n + 8]);
-        POOL.copy_from_slice(&new);
+        pool.copy_from_slice(&new);
     });
 }
 
@@ -115,7 +114,8 @@ pub fn add_entropy(bytes: &[u8]) {
 /// (включая прерывания — внутренне глушит IF на короткий участок).
 pub fn random_bytes(out: &mut [u8]) {
     init();
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with(|g| {
+        let pool = POOL.get(g);
         let mut off = 0usize;
         while off < out.len() {
             // Свежая энтропия: TSC + счётчик. Даже если TSC не сдвинулся
@@ -127,11 +127,11 @@ pub fn random_bytes(out: &mut [u8]) {
 
             // h = SHA256(POOL || extra); POOL' = h; output = h[..n]
             let mut buf = [0u8; POOL_BYTES + 16];
-            buf[..POOL_BYTES].copy_from_slice(&POOL);
+            buf[..POOL_BYTES].copy_from_slice(pool);
             buf[POOL_BYTES..].copy_from_slice(&extra);
             let h = sha256::hash(&buf);
 
-            POOL.copy_from_slice(&h);
+            pool.copy_from_slice(&h);
 
             let n = core::cmp::min(32, out.len() - off);
             out[off..off + n].copy_from_slice(&h[..n]);

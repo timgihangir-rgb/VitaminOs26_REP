@@ -90,8 +90,8 @@ VBE_LIST         equ 0x1400       ; копия списка режимов из 
 VBE_LIST_MAX     equ 256          ; слов вместе с терминатором 0xFFFF
 VBE_MAX_WIDTH    equ 1920         ; потолок выбора с EDID: совпадает с
 VBE_MAX_HEIGHT   equ 1200         ; максимумом поверхностей окна (src/win.rs)
-VBE_SAFE_WIDTH   equ 1280         ; без EDID не угадываем монитор: берём
-VBE_SAFE_HEIGHT  equ 800          ; безопасный режим, как раньше
+VBE_SAFE_WIDTH   equ 1024         ; без EDID не угадываем монитор: берём
+VBE_SAFE_HEIGHT  equ 768          ; режим, который умеет любая панель/CRT
 VBE_OK           equ 0x1300       ; dw: 1 - графический режим включён
 VBE_BEST_MODE    equ 0x1302       ; dw: номер выбранного режима
 VBE_BEST_PIX     equ 0x1304       ; dd: разрешение в пикселях

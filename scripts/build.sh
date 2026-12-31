@@ -242,7 +242,7 @@ build_iso() {
 }
 
 echo "Building GRUB ISOs..."
-build_iso "$ISO_LIVE" grub.cfg
+VITAMIN_LIVE_CALLED_FROM_BUILD=1 ./scripts/run-live.sh --build-only
 build_iso "$ISO_INSTALLER" grub-installer.cfg
 cp "$ISO_LIVE" "$ISO"
 

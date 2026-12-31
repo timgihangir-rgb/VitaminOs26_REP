@@ -16,6 +16,7 @@ mod config;
 mod cursor;
 mod desk;
 mod devices;
+mod ehci;
 mod elf;
 mod exec;
 mod fb;
@@ -90,9 +91,7 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
     let (phys_mem_offset, memory_regions) = unsafe { memory::boot_params(mb_info_ptr) };
 
     memory::init_allocator(memory_regions);
-    let mut mapper = unsafe { memory::init(phys_mem_offset) };
-
-    match memory::init_heap(&mut mapper, unsafe { &mut memory::FRAME_ALLOC }) {
+    match memory::init_heap(phys_mem_offset) {
         Ok(()) => unsafe {
             Allocator::init(memory::HEAP_START as *mut u8, memory::HEAP_SIZE);
         },
@@ -123,8 +122,12 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
     // Загрузочный экран: баннер + статусы подсистем.
     splash::draw(&mut writer);
 
-    // Блочный бэкенд выбирается до первого обращения к диску: AHCI/SATA,
-    // если контроллер есть, иначе legacy ATA PIO.
+    // Live-CD: GRUB передаёт VITAFS образом-модулем live.img. Он имеет
+    // приоритет над физическими дисками, чтобы CD-загрузка не трогала
+    // внутренний накопитель.
+    blockdev::init_ramdisk();
+    // Блочный бэкенд выбирается до первого обращения к диску: live-модуль,
+    // AHCI/SATA, если контроллер есть, иначе legacy ATA PIO.
     blockdev::init();
     if blockdev::present() {
         let name = alloc::format!("block device: {}", blockdev::backend_name());
@@ -177,7 +180,7 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
     audio::init();
 
     scheduler::init();
-    scheduler::set_vfs(&mut vfs);
+    scheduler::set_vfs(vfs);
     interrupts::init();
     smp::start_aps();
     rand::init();
@@ -185,6 +188,9 @@ pub extern "C" fn kernel_main(_magic: u64, mb_info_ptr: u64) -> ! {
     // USB-клавиатура поднимается отдельной задачей: сброс порта по USB-специ
     // требует паузы в десятки миллисекунд, а загрузку тормозить нельзя.
     let _ = scheduler::spawn("usbkbd", alloc::boxed::Box::new(|| usb::run()));
+    // Фоновый приём сети: TCP/ARP/DNS должны продвигаться и без вызовов
+    // приложения (иначе пакеты стоят в кольце, ACK не уходят).
+    let _ = scheduler::spawn("netrx", alloc::boxed::Box::new(|| net::run()));
     let smp_line = alloc::format!(
         "multitasking ready ({} CPUs online, 1000 Hz)",
         smp::online_cpus()

@@ -53,20 +53,44 @@ const START_PREFILL: usize = 4;
 const FRAME_BYTES: usize = 4096;
 const FRAME_SAMPLES: u32 = (FRAME_BYTES / 2) as u32;
 
-static mut BACKEND: u32 = BACKEND_NONE;
-static mut NAM_BASE: u16 = 0;
-static mut NABM_BASE: u16 = 0;
-static mut FRAMES: [u64; NDESC] = [0; NDESC];
-static mut BDL_PHYS: u64 = 0;
-static mut RUNNING: bool = false;
-static mut WRITE_IDX: usize = 0;
-static mut FILL_BYTES: usize = 0;
-static mut FREE_DESCS: usize = MAX_INFLIGHT;
-static mut QUEUED: usize = 0;
-static mut CIV_LAST: u8 = 0;
+const STREAM_BUF: usize = 16384;
+
+struct AudioHw {
+    backend: u32,
+    nam_base: u16,
+    nabm_base: u16,
+    frames: [u64; NDESC],
+    bdl_phys: u64,
+    running: bool,
+    write_idx: usize,
+    fill_bytes: usize,
+    free_descs: usize,
+    queued: usize,
+    civ_last: u8,
+}
+
+impl AudioHw {
+    const fn new() -> AudioHw {
+        AudioHw {
+            backend: BACKEND_NONE,
+            nam_base: 0,
+            nabm_base: 0,
+            frames: [0; NDESC],
+            bdl_phys: 0,
+            running: false,
+            write_idx: 0,
+            fill_bytes: 0,
+            free_descs: MAX_INFLIGHT,
+            queued: 0,
+            civ_last: 0,
+        }
+    }
+}
+
+static AUDIO: crate::sync::Cell<AudioHw, crate::sync::AudioLock> =
+    crate::sync::Cell::new(AudioHw::new());
 
 pub const MAX_STREAMS: usize = 8;
-const STREAM_BUF: usize = 16384;
 
 #[derive(Clone, Copy)]
 struct Stream {
@@ -87,9 +111,10 @@ impl Stream {
     };
 }
 
-static mut STREAMS: [Stream; MAX_STREAMS] = [Stream::EMPTY; MAX_STREAMS];
-static mut STREAM_BUFS: [[u8; STREAM_BUF]; MAX_STREAMS] =
-    [[0u8; STREAM_BUF]; MAX_STREAMS];
+static STREAMS: crate::sync::Cell<[Stream; MAX_STREAMS], crate::sync::AudioLock> =
+    crate::sync::Cell::new([Stream::EMPTY; MAX_STREAMS]);
+static STREAM_BUFS: crate::sync::Cell<[[u8; STREAM_BUF]; MAX_STREAMS], crate::sync::AudioLock> =
+    crate::sync::Cell::new([[0u8; STREAM_BUF]; MAX_STREAMS]);
 
 unsafe fn inb(port: u16) -> u8 {
     Port::<u8>::new(port).read()
@@ -145,11 +170,11 @@ fn find_ac97() -> Option<(u8, u8, u32, u32)> {
     None
 }
 
-unsafe fn init_ac97(slot: u8, func: u8, bar0: u32, bar1: u32) -> bool {
+unsafe fn init_ac97(hw: &mut AudioHw, slot: u8, func: u8, bar0: u32, bar1: u32) -> bool {
     let nam = (bar0 & !3) as u16;
     let nabm = (bar1 & !3) as u16;
-    NAM_BASE = nam;
-    NABM_BASE = nabm;
+    hw.nam_base = nam;
+    hw.nabm_base = nabm;
 
     let cmd = crate::pci::read_u16(0, slot, func, 0x04);
     crate::pci::write_u16(0, slot, func, 0x04, cmd | 0x0005);
@@ -199,8 +224,8 @@ unsafe fn init_ac97(slot: u8, func: u8, bar0: u32, bar1: u32) -> bool {
         entry.write_volatile((frames[i] & 0xFFFF_FFFF) as u32);
         entry.add(1).write_volatile(FRAME_SAMPLES);
     }
-    FRAMES = frames;
-    BDL_PHYS = bdl_phys;
+    hw.frames = frames;
+    hw.bdl_phys = bdl_phys;
 
     // Максимальная громкость и снятие mute (в AC'97 0 = max, 0x8000 = mute).
     outw(nam + AC97_NAM_MASTER_VOL, 0x0000);
@@ -210,35 +235,36 @@ unsafe fn init_ac97(slot: u8, func: u8, bar0: u32, bar1: u32) -> bool {
     outw(nam + AC97_NAM_FRONT_DAC_RATE, SAMPLE_RATE as u16);
     outb(nabm + NABM_PO_CR, 0x02);
     outw(nabm + NABM_PO_SR, 0x1f);
-    BACKEND = BACKEND_AC97;
-    RUNNING = false;
-    WRITE_IDX = 0;
-    FILL_BYTES = 0;
-    FREE_DESCS = MAX_INFLIGHT;
-    QUEUED = 0;
-    CIV_LAST = 0;
-    let _ = NAM_BASE;
+    hw.backend = BACKEND_AC97;
+    hw.running = false;
+    hw.write_idx = 0;
+    hw.fill_bytes = 0;
+    hw.free_descs = MAX_INFLIGHT;
+    hw.queued = 0;
+    hw.civ_last = 0;
+    let _ = hw.nam_base;
     true
 }
 
 pub fn init() {
     if let Some((slot, func, bar0, bar1)) = find_ac97() {
-        let ok = crate::sync::locked(|| unsafe { init_ac97(slot, func, bar0, bar1) });
+        let ok = crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| unsafe {
+            init_ac97(AUDIO.get(g), slot, func, bar0, bar1)
+        });
         if ok {
             log("backend=ac97 rate=48000 stereo s16le");
             return;
         }
     }
-    unsafe {
-        BACKEND = BACKEND_PCSPK;
-    }
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| AUDIO.get(g).backend = BACKEND_PCSPK);
     log("backend=pcspk (fallback: tone only)");
 }
 
 pub fn info() -> (u32, u32, u32, u32, u32) {
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| {
+        let hw = AUDIO.get(g);
         (
-            BACKEND,
+            hw.backend,
             SAMPLE_RATE,
             CHANNELS,
             FORMAT_S16LE,
@@ -247,22 +273,22 @@ pub fn info() -> (u32, u32, u32, u32, u32) {
     })
 }
 
-unsafe fn start_hardware(lvi: usize) {
-    let nabm = NABM_BASE;
+unsafe fn start_hardware(hw: &mut AudioHw, lvi: usize) {
+    let nabm = hw.nabm_base;
     outb(nabm + NABM_PO_CR, 0x02); // reset bus master
     outw(nabm + NABM_PO_SR, 0x1f); // clear status bits
-    outl(nabm + NABM_PO_BDBAR, (BDL_PHYS & 0xFFFF_FFFF) as u32);
+    outl(nabm + NABM_PO_BDBAR, (hw.bdl_phys & 0xFFFF_FFFF) as u32);
     outb(nabm + NABM_PO_LVI, lvi as u8);
     outb(nabm + NABM_PO_CR, 0x01); // RPBM (run)
-    RUNNING = true;
-    CIV_LAST = 0;
+    hw.running = true;
+    hw.civ_last = 0;
 }
 
-unsafe fn service_locked() {
-    if BACKEND != BACKEND_AC97 || !RUNNING {
+unsafe fn service_locked(hw: &mut AudioHw) {
+    if hw.backend != BACKEND_AC97 || !hw.running {
         return;
     }
-    let nabm = NABM_BASE;
+    let nabm = hw.nabm_base;
     let sr = inw(nabm + NABM_PO_SR);
     if sr & 1 != 0 {
         // DCH: проиграли последний валидный дескриптор. Останавливаем
@@ -270,21 +296,21 @@ unsafe fn service_locked() {
         // очередь; следующий audio_write начнёт с индекса 0 заново.
         outb(nabm + NABM_PO_CR, 0x00);
         outw(nabm + NABM_PO_SR, 0x1f);
-        RUNNING = false;
-        WRITE_IDX = 0;
-        FILL_BYTES = 0;
-        FREE_DESCS = MAX_INFLIGHT;
-        QUEUED = 0;
-        CIV_LAST = 0;
+        hw.running = false;
+        hw.write_idx = 0;
+        hw.fill_bytes = 0;
+        hw.free_descs = MAX_INFLIGHT;
+        hw.queued = 0;
+        hw.civ_last = 0;
         return;
     }
     let civ = inb(nabm + NABM_PO_CIV) & 0x1f;
-    if civ != CIV_LAST {
-        let diff = ((civ as usize + NDESC - CIV_LAST as usize) % NDESC) as usize;
+    if civ != hw.civ_last {
+        let diff = ((civ as usize + NDESC - hw.civ_last as usize) % NDESC) as usize;
         if diff > 0 {
-            FREE_DESCS = cmp::min(MAX_INFLIGHT, FREE_DESCS.saturating_add(diff));
+            hw.free_descs = cmp::min(MAX_INFLIGHT, hw.free_descs.saturating_add(diff));
         }
-        CIV_LAST = civ;
+        hw.civ_last = civ;
     }
 }
 
@@ -294,41 +320,44 @@ pub fn write_pcm(data: &[u8]) -> i64 {
     if data.is_empty() {
         return 0;
     }
-    crate::sync::locked(|| unsafe {
-        if BACKEND != BACKEND_AC97 {
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| {
+        let hw = AUDIO.get(g);
+        if hw.backend != BACKEND_AC97 {
             return -1;
         }
-        service_locked();
-        let mut off = 0usize;
-        while off < data.len() {
-            if FILL_BYTES == 0 {
-                if FREE_DESCS == 0 {
-                    break;
-                }
-                FREE_DESCS -= 1;
-            }
-            let base = (PHYS_MEM_OFFSET + FRAMES[WRITE_IDX]) as *mut u8;
-            let n = cmp::min(FRAME_BYTES - FILL_BYTES, data.len() - off);
-            core::ptr::copy_nonoverlapping(data.as_ptr().add(off), base.add(FILL_BYTES), n);
-            FILL_BYTES += n;
-            off += n;
-            if FILL_BYTES == FRAME_BYTES {
-                let idx = WRITE_IDX;
-                if RUNNING {
-                    outb(NABM_BASE + NABM_PO_LVI, idx as u8);
-                } else {
-                    QUEUED += 1;
-                    if QUEUED >= START_PREFILL {
-                        start_hardware(idx);
-                        QUEUED = 0;
+        unsafe {
+            service_locked(hw);
+            let mut off = 0usize;
+            while off < data.len() {
+                if hw.fill_bytes == 0 {
+                    if hw.free_descs == 0 {
+                        break;
                     }
+                    hw.free_descs -= 1;
                 }
-                WRITE_IDX = (WRITE_IDX + 1) % NDESC;
-                FILL_BYTES = 0;
+                let base = (PHYS_MEM_OFFSET + hw.frames[hw.write_idx]) as *mut u8;
+                let n = cmp::min(FRAME_BYTES - hw.fill_bytes, data.len() - off);
+                core::ptr::copy_nonoverlapping(data.as_ptr().add(off), base.add(hw.fill_bytes), n);
+                hw.fill_bytes += n;
+                off += n;
+                if hw.fill_bytes == FRAME_BYTES {
+                    let idx = hw.write_idx;
+                    if hw.running {
+                        outb(hw.nabm_base + NABM_PO_LVI, idx as u8);
+                    } else {
+                        hw.queued += 1;
+                        if hw.queued >= START_PREFILL {
+                            start_hardware(hw, idx);
+                            hw.queued = 0;
+                        }
+                    }
+                    hw.write_idx = (hw.write_idx + 1) % NDESC;
+                    hw.fill_bytes = 0;
+                }
             }
+            service_locked(hw);
+            off as i64
         }
-        service_locked();
-        off as i64
     })
 }
 
@@ -356,11 +385,13 @@ unsafe fn pcspk_set(freq: u32) {
 
 /// Тон PC speaker (только fallback-бэкенд). freq=0 выключает динамик.
 pub fn tone(freq: u32) -> i64 {
-    crate::sync::locked(|| unsafe {
-        if BACKEND != BACKEND_PCSPK {
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| {
+        if AUDIO.get(g).backend != BACKEND_PCSPK {
             return -1;
         }
-        pcspk_set(freq);
+        unsafe {
+            pcspk_set(freq);
+        }
         0
     })
 }
@@ -368,30 +399,34 @@ pub fn tone(freq: u32) -> i64 {
 /// Обслуживает AC'97 без записи PCM: замечает завершение очереди и
 /// останавливает bus master, чтобы карта не гнала бесконечную тишину.
 pub fn service() -> bool {
-    crate::sync::locked(|| unsafe {
-        if BACKEND != BACKEND_AC97 {
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| {
+        let hw = AUDIO.get(g);
+        if hw.backend != BACKEND_AC97 {
             return false;
         }
-        if !RUNNING && QUEUED > 0 && FILL_BYTES == 0 {
-            let last = (WRITE_IDX + NDESC - 1) % NDESC;
-            start_hardware(last);
-            QUEUED = 0;
+        unsafe {
+            if !hw.running && hw.queued > 0 && hw.fill_bytes == 0 {
+                let last = (hw.write_idx + NDESC - 1) % NDESC;
+                start_hardware(hw, last);
+                hw.queued = 0;
+            }
+            service_locked(hw);
         }
-        service_locked();
         true
     })
 }
 
 pub fn stream_open(pid: usize) -> Option<u32> {
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| {
+        let streams = STREAMS.get(g);
         for i in 0..MAX_STREAMS {
-            if STREAMS[i].used && STREAMS[i].owner == pid {
+            if streams[i].used && streams[i].owner == pid {
                 return Some(i as u32);
             }
         }
         for i in 0..MAX_STREAMS {
-            if !STREAMS[i].used {
-                STREAMS[i] = Stream {
+            if !streams[i].used {
+                streams[i] = Stream {
                     used: true,
                     owner: pid,
                     read: 0,
@@ -406,11 +441,12 @@ pub fn stream_open(pid: usize) -> Option<u32> {
 }
 
 pub fn stream_close(pid: usize) -> bool {
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| {
+        let streams = STREAMS.get(g);
         let mut closed = false;
         for i in 0..MAX_STREAMS {
-            if STREAMS[i].used && STREAMS[i].owner == pid {
-                STREAMS[i] = Stream::EMPTY;
+            if streams[i].used && streams[i].owner == pid {
+                streams[i] = Stream::EMPTY;
                 closed = true;
             }
         }
@@ -419,20 +455,23 @@ pub fn stream_close(pid: usize) -> bool {
 }
 
 pub fn stream_clear(pid: usize) {
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| {
+        let streams = STREAMS.get(g);
         for i in 0..MAX_STREAMS {
-            if STREAMS[i].used && STREAMS[i].owner == pid {
-                STREAMS[i] = Stream::EMPTY;
+            if streams[i].used && streams[i].owner == pid {
+                streams[i] = Stream::EMPTY;
             }
         }
     });
 }
 
 pub fn stream_write(pid: usize, data: &[u8]) -> i64 {
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| {
+        let streams = STREAMS.get(g);
+        let bufs = STREAM_BUFS.get(g);
         let mut id = None;
         for i in 0..MAX_STREAMS {
-            if STREAMS[i].used && STREAMS[i].owner == pid {
+            if streams[i].used && streams[i].owner == pid {
                 id = Some(i);
                 break;
             }
@@ -444,21 +483,17 @@ pub fn stream_write(pid: usize, data: &[u8]) -> i64 {
         if max_len == 0 {
             return 0;
         }
-        let s = &mut STREAMS[id];
+        let s = &mut streams[id];
         let space = STREAM_BUF - s.count;
         let n = cmp::min(max_len, space) & !3;
         if n == 0 {
             return 0;
         }
-        let buf = &mut STREAM_BUFS[id];
+        let buf = &mut bufs[id];
         let first = cmp::min(n, STREAM_BUF - s.write);
-        core::ptr::copy_nonoverlapping(data.as_ptr(), buf.as_mut_ptr().add(s.write), first);
+        buf[s.write..s.write + first].copy_from_slice(&data[..first]);
         if n > first {
-            core::ptr::copy_nonoverlapping(
-                data.as_ptr().add(first),
-                buf.as_mut_ptr(),
-                n - first,
-            );
+            buf[..n - first].copy_from_slice(&data[first..n]);
         }
         s.write = (s.write + n) % STREAM_BUF;
         s.count += n;
@@ -467,22 +502,24 @@ pub fn stream_write(pid: usize, data: &[u8]) -> i64 {
 }
 
 pub fn stream_read(id: u32, out: &mut [u8]) -> i64 {
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::AudioLock, _>(|g| {
+        let streams = STREAMS.get(g);
+        let bufs = STREAM_BUFS.get(g);
         let i = id as usize;
-        if i >= MAX_STREAMS || !STREAMS[i].used {
+        if i >= MAX_STREAMS || !streams[i].used {
             return -1;
         }
         let max_len = out.len() & !3;
-        let s = &mut STREAMS[i];
+        let s = &mut streams[i];
         let n = cmp::min(max_len, s.count) & !3;
         if n == 0 {
             return 0;
         }
-        let buf = &STREAM_BUFS[i];
+        let buf = &bufs[i];
         let first = cmp::min(n, STREAM_BUF - s.read);
-        core::ptr::copy_nonoverlapping(buf.as_ptr().add(s.read), out.as_mut_ptr(), first);
+        out[..first].copy_from_slice(&buf[s.read..s.read + first]);
         if n > first {
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), out.as_mut_ptr().add(first), n - first);
+            out[first..n].copy_from_slice(&buf[..n - first]);
         }
         s.read = (s.read + n) % STREAM_BUF;
         s.count -= n;

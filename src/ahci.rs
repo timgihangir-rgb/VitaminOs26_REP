@@ -110,33 +110,53 @@ const SPIN: usize = 200_000;
 // ─── Структуры для DMA (выравнены по требованиям спецификации) ─────────
 #[repr(C, align(1024))]
 struct CmdList([u8; CMD_LIST_SIZE]);
-static mut CMD_LIST: CmdList = CmdList([0; CMD_LIST_SIZE]);
 
 #[repr(C, align(256))]
 struct CmdTable([u8; CMD_TABLE_SIZE]);
-static mut CMD_TABLE: CmdTable = CmdTable([0; CMD_TABLE_SIZE]);
 
 #[repr(C, align(256))]
 struct FisArea([u8; FIS_AREA_SIZE]);
-static mut FIS_AREA: FisArea = FisArea([0; FIS_AREA_SIZE]);
 
 #[repr(C, align(4096))]
 struct DmaBuf([u8; DMA_SIZE]);
-static mut DMA: DmaBuf = DmaBuf([0; DMA_SIZE]);
 
-// ─── Состояние драйвера ─────────
-static mut MMIO: usize = 0;
-/// Базовый адрес блока регистров ВЫБРАННОГО порта.
-static mut PORT: usize = 0;
 /// Ёмкость каждого реализованного порта (в секторах 512 Б). None - порт пуст.
 const MAX_PORTS: usize = 32;
-static mut PORT_CAP: [Option<u64>; MAX_PORTS] = [None; MAX_PORTS];
-/// Модель и серийный номер диска за портом — из IDENTIFY при init().
-/// Держим сырыми байтами: String в статике требует inline-const, которого
-/// ещё нет в используемом тулчейне.
+/// Длина строковых полей модели/серийника.
 const STR_LEN: usize = 48;
-static mut PORT_MODEL: [[u8; STR_LEN]; MAX_PORTS] = [[0; STR_LEN]; MAX_PORTS];
-static mut PORT_SERIAL: [[u8; STR_LEN]; MAX_PORTS] = [[0; STR_LEN]; MAX_PORTS];
+
+struct AhciState {
+    cmd_list: CmdList,
+    cmd_table: CmdTable,
+    fis_area: FisArea,
+    dma: DmaBuf,
+    /// MMIO-база контроллера (0 — не найден).
+    mmio: usize,
+    /// Базовый адрес блока регистров ВЫБРАННОГО порта.
+    port: usize,
+    port_cap: [Option<u64>; MAX_PORTS],
+    port_model: [[u8; STR_LEN]; MAX_PORTS],
+    port_serial: [[u8; STR_LEN]; MAX_PORTS],
+    /// Индекс выбранного порта; usize::MAX - ни один не выбран.
+    selected: usize,
+}
+
+impl AhciState {
+    const fn new() -> AhciState {
+        AhciState {
+            cmd_list: CmdList([0; CMD_LIST_SIZE]),
+            cmd_table: CmdTable([0; CMD_TABLE_SIZE]),
+            fis_area: FisArea([0; FIS_AREA_SIZE]),
+            dma: DmaBuf([0; DMA_SIZE]),
+            mmio: 0,
+            port: 0,
+            port_cap: [None; MAX_PORTS],
+            port_model: [[0; STR_LEN]; MAX_PORTS],
+            port_serial: [[0; STR_LEN]; MAX_PORTS],
+            selected: usize::MAX,
+        }
+    }
+}
 
 /// Что удалось узнать о диске из IDENTIFY.
 struct IdentifyInfo {
@@ -144,29 +164,30 @@ struct IdentifyInfo {
     model: [u8; STR_LEN],
     serial: [u8; STR_LEN],
 }
-/// Индекс выбранного порта; usize::MAX - ни один не выбран.
-static mut SELECTED: usize = usize::MAX;
+
+static AHCI: crate::sync::Cell<AhciState, crate::sync::AhciLock> =
+    crate::sync::Cell::new(AhciState::new());
 /// Сериализация команд на случай вызова без запрета прерываний.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 #[inline]
-fn hba(off: usize) -> u32 {
-    unsafe { core::ptr::read_volatile((MMIO + off) as *const u32) }
+fn hba(mmio: usize, off: usize) -> u32 {
+    unsafe { core::ptr::read_volatile((mmio + off) as *const u32) }
 }
 
 #[inline]
-fn hba_set(off: usize, v: u32) {
-    unsafe { core::ptr::write_volatile((MMIO + off) as *mut u32, v) }
+fn hba_set(mmio: usize, off: usize, v: u32) {
+    unsafe { core::ptr::write_volatile((mmio + off) as *mut u32, v) }
 }
 
 #[inline]
-fn prt(off: usize) -> u32 {
-    unsafe { core::ptr::read_volatile((PORT + off) as *const u32) }
+fn prt(port: usize, off: usize) -> u32 {
+    unsafe { core::ptr::read_volatile((port + off) as *const u32) }
 }
 
 #[inline]
-fn prt_set(off: usize, v: u32) {
-    unsafe { core::ptr::write_volatile((PORT + off) as *mut u32, v) }
+fn prt_set(port: usize, off: usize, v: u32) {
+    unsafe { core::ptr::write_volatile((port + off) as *mut u32, v) }
 }
 
 /// Физический адрес ядерной памяти: ядро отображено со сдвигом PHYS_MEM_OFFSET.
@@ -180,8 +201,9 @@ struct Lock;
 
 impl Lock {
     fn take() -> Lock {
+        let mut w = crate::halt::Wait::new(60_000, u32::MAX);
         while BUSY.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
+            w.step();
         }
         Lock
     }
@@ -195,179 +217,195 @@ impl Drop for Lock {
 
 /// Останавливает портовые DMA-движки и ждёт, когда HBA погасит CR.
 /// Без этого следующий запуск ST может не дать CR (AXI-пример из спецификации).
-unsafe fn port_stop() -> bool {
-    let mut cmd = prt(P_CMD);
+unsafe fn port_stop(port: usize) -> bool {
+    let mut cmd = prt(port, P_CMD);
     cmd &= !(CMD_ST | CMD_FRE);
-    prt_set(P_CMD, cmd);
-    for _ in 0..SPIN {
-        if prt(P_CMD) & CMD_CR == 0 {
+    prt_set(port, P_CMD, cmd);
+    let mut w = crate::halt::Wait::new(5000, SPIN as u32);
+    while !w.expired() {
+        if prt(port, P_CMD) & CMD_CR == 0 {
             return true;
         }
-        core::hint::spin_loop();
+        w.step();
     }
     false
 }
 
 /// Поднимает порт: адреса структур, движки ST|FRE, раскрутка линка.
 /// Порядок шагов - как в ahci_port_setup() у SeaBIOS.
-unsafe fn port_start(index: usize) -> bool {
-    PORT = MMIO + PORT_BASE + index * PORT_STRIDE;
-
+unsafe fn port_start(port: usize, clb: u64, fb: u64) -> bool {
     // BIOS мог уже что-то запустить - гасим его движениями.
-    let _ = port_stop();
+    let _ = port_stop(port);
 
     // Сброс task file: запись в SStatus сбрасывает DET у устройства,
     // ждём пока оно погаснет.
-    prt_set(P_SSTS, 0xFFFF_FFFF);
-    for _ in 0..SPIN {
-        if prt(P_SSTS) & 0x0F == 0 {
+    prt_set(port, P_SSTS, 0xFFFF_FFFF);
+    let mut w = crate::halt::Wait::new(5000, SPIN as u32);
+    while !w.expired() {
+        if prt(port, P_SSTS) & 0x0F == 0 {
             break;
         }
-        core::hint::spin_loop();
+        w.step();
     }
 
-    let (clb, fb) = (phys(CMD_LIST.0.as_ptr()), phys(FIS_AREA.0.as_ptr()));
-    prt_set(P_CLBU, (clb >> 32) as u32);
-    prt_set(P_CLB, clb as u32);
-    prt_set(P_FBU, (fb >> 32) as u32);
-    prt_set(P_FB, fb as u32);
+    prt_set(port, P_CLBU, (clb >> 32) as u32);
+    prt_set(port, P_CLB, clb as u32);
+    prt_set(port, P_FBU, (fb >> 32) as u32);
+    prt_set(port, P_FB, fb as u32);
 
     // Прерывания выключены: обработчика AHCI в ядре нет, лишний IRQ в никуда.
-    prt_set(P_IE, 0);
-    prt_set(P_IS, 0xFFFF_FFFF);
+    prt_set(port, P_IE, 0);
+    prt_set(port, P_IS, 0xFFFF_FFFF);
 
     // Раскрутка линка и включение движков приёма FIS.
-    let mut cmd = prt(P_CMD) & !(0xF << 28);
+    let mut cmd = prt(port, P_CMD) & !(0xF << 28);
     cmd |= CMD_FRE | CMD_SUD | CMD_POD | CMD_ICC_ACTIVE;
-    prt_set(P_CMD, cmd);
+    prt_set(port, P_CMD, cmd);
     let mut link_up = false;
-    for _ in 0..SPIN {
+    let mut w = crate::halt::Wait::new(5000, SPIN as u32);
+    while !w.expired() {
         // SStatus: 0b011 = Device PhyComm established, значит за портом есть диск.
-        if prt(P_SSTS) & 0x07 == 0x03 {
+        if prt(port, P_SSTS) & 0x07 == 0x03 {
             link_up = true;
             break;
         }
-        core::hint::spin_loop();
+        w.step();
     }
     if !link_up {
         return false;
     }
 
     // Гасим ошибки PHY, оставшиеся от предыдущего запуска.
-    let serr = prt(P_SERR);
+    let serr = prt(port, P_SERR);
     if serr != 0 {
-        prt_set(P_SERR, serr);
+        prt_set(port, P_SERR, serr);
     }
 
     // Ждём, пока диск перестанет быть занятым: иначе первая команда уйдёт в
     // устройство, которое ещё раскручивается после сброса.
-    for _ in 0..SPIN {
-        if prt(P_TFDATA) & ((ST_BSY | ST_DRQ) as u32) == 0 {
+    let mut w = crate::halt::Wait::new(5000, SPIN as u32);
+    while !w.expired() {
+        if prt(port, P_TFDATA) & ((ST_BSY | ST_DRQ) as u32) == 0 {
             break;
         }
-        core::hint::spin_loop();
+        w.step();
     }
 
-    cmd = prt(P_CMD) & !(0xF << 28);
+    cmd = prt(port, P_CMD) & !(0xF << 28);
     cmd |= CMD_ST | CMD_ICC_ACTIVE;
-    prt_set(P_CMD, cmd);
-    for _ in 0..SPIN {
-        if prt(P_CMD) & CMD_CR != 0 {
+    prt_set(port, P_CMD, cmd);
+    let mut w = crate::halt::Wait::new(5000, SPIN as u32);
+    while !w.expired() {
+        if prt(port, P_CMD) & CMD_CR != 0 {
             // Первичный D2H FIS при старте порта - не результат нашей команды.
-            prt_set(P_IS, 0xFFFF_FFFF);
+            prt_set(port, P_IS, 0xFFFF_FFFF);
             return true;
         }
-        core::hint::spin_loop();
+        w.step();
     }
-    let _ = port_stop();
+    let _ = port_stop(port);
     false
 }
 
 /// Аварийное восстановление активного порта после оборванной команды
 /// (задачу-владельца DISK_LOCK убили/приостановили в середине обмена).
 pub fn recover_active() {
-    unsafe {
-        BUSY.store(false, Ordering::Release);
-        if MMIO != 0 && PORT != 0 {
-            port_recover();
-        }
+    BUSY.store(false, Ordering::Release);
+    let (mmio, port) = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        (st.mmio, st.port)
+    });
+    if mmio != 0 && port != 0 {
+        unsafe { port_recover(mmio, port) };
     }
 }
 
 /// Отправляет одну команду и ждёт её завершения. Данные (если data) кладутся
 /// в DMA-буфер до вызова и читаются из него после.
-unsafe fn run_cmd(command: u8, feature: u8, lba: u64, count: u16, data: bool) -> Result<(), ()> {
-    CMD_TABLE.0.fill(0);
+unsafe fn run_cmd(
+    port: usize,
+    command: u8,
+    feature: u8,
+    lba: u64,
+    count: u16,
+    data: bool,
+) -> Result<(), ()> {
+    crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        st.cmd_table.0.fill(0);
 
-    // Host Bus Data FIS: task file ATA в порядке её регистров
-    // (совпадает с struct sata_cmd_fis в SeaBIOS и разбором в QEMU).
-    let f = &mut CMD_TABLE.0[..20];
-    f[0] = 0x27; // Register FIS Host Bus -> Device
-    f[1] = 0x80; // C: FIS обновляет task file
-    f[2] = command;
-    f[3] = feature;
-    f[4] = lba as u8;
-    f[5] = (lba >> 8) as u8;
-    f[6] = (lba >> 16) as u8;
-    f[7] = 0x40; // Device: режим LBA (обязателен для *_DMA_EXT)
-    f[8] = (lba >> 24) as u8;
-    f[9] = (lba >> 32) as u8;
-    f[10] = (lba >> 40) as u8;
-    f[12] = (count & 0xFF) as u8;
-    f[13] = (count >> 8) as u8;
-    f[15] = 0; // Control
+        // Host Bus Data FIS: task file ATA в порядке её регистров
+        // (совпадает с struct sata_cmd_fis в SeaBIOS и разбором в QEMU).
+        let f = &mut st.cmd_table.0[..20];
+        f[0] = 0x27; // Register FIS Host Bus -> Device
+        f[1] = 0x80; // C: FIS обновляет task file
+        f[2] = command;
+        f[3] = feature;
+        f[4] = lba as u8;
+        f[5] = (lba >> 8) as u8;
+        f[6] = (lba >> 16) as u8;
+        f[7] = 0x40; // Device: режим LBA (обязателен для *_DMA_EXT)
+        f[8] = (lba >> 24) as u8;
+        f[9] = (lba >> 32) as u8;
+        f[10] = (lba >> 40) as u8;
+        f[12] = (count & 0xFF) as u8;
+        f[13] = (count >> 8) as u8;
+        f[15] = 0; // Control
 
-    // PRD: одна запись с адресом DMA-буфера. Счётчик байт нумеруется с нуля и
-    // лежит в младших битах DW3 - так пишут и SeaBIOS (prdt[0].flags = bsize - 1),
-    // и Linux (ahci_sg[si].flags_size = sg_len - 1); QEMU читает ровно это поле.
-    let mut prdtl = 0u16;
-    if data {
-        let p = phys(DMA.0.as_ptr());
-        let bytes = (count as u32) * 512 - 1;
-        let prd = &mut CMD_TABLE.0[PRDT_OFF..PRDT_OFF + 16];
-        prd[0..4].copy_from_slice(&(p as u32).to_le_bytes());
-        prd[4..8].copy_from_slice(&((p >> 32) as u32).to_le_bytes());
-        prd[12..16].copy_from_slice(&bytes.to_le_bytes());
-        prdtl = 1;
-    }
+        // PRD: одна запись с адресом DMA-буфера. Счётчик байт нумеруется с нуля и
+        // лежит в младших битах DW3 - так пишут и SeaBIOS (prdt[0].flags = bsize - 1),
+        // и Linux (ahci_sg[si].flags_size = sg_len - 1); QEMU читает ровно это поле.
+        let mut prdtl = 0u16;
+        if data {
+            let p = phys(st.dma.0.as_ptr());
+            let bytes = (count as u32) * 512 - 1;
+            let prd = &mut st.cmd_table.0[PRDT_OFF..PRDT_OFF + 16];
+            prd[0..4].copy_from_slice(&(p as u32).to_le_bytes());
+            prd[4..8].copy_from_slice(&((p >> 32) as u32).to_le_bytes());
+            prd[12..16].copy_from_slice(&bytes.to_le_bytes());
+            prdtl = 1;
+        }
 
-    // Запись списка команд: DW0 - флаги и число PRD-записей, DW1 - счётчик
-    // байт PRD (для AHCI не нужен, HBA берёт длину из самих PRD), DW2/DW3 -
-    // физический адрес таблицы команды.
-    let ct = phys(CMD_TABLE.0.as_ptr());
-    let mut dw0 = (prdtl as u32) << 16 | 5; // младшие 4 бита: длина FIS в dword'ах
-    if command == ATA_WRITE_EXT {
-        dw0 |= 1 << 6; // W: запись
-    }
-    CMD_LIST.0.fill(0);
-    let le = &mut CMD_LIST.0[..32];
-    le[0..4].copy_from_slice(&dw0.to_le_bytes());
-    le[8..12].copy_from_slice(&(ct as u32).to_le_bytes());
-    le[12..16].copy_from_slice(&((ct >> 32) as u32).to_le_bytes());
-    le[28..32].copy_from_slice(&(command as u32).to_le_bytes()); // DW7: код команды
+        // Запись списка команд: DW0 - флаги и число PRD-записей, DW1 - счётчик
+        // байт PRD (для AHCI не нужен, HBA берёт длину из самих PRD), DW2/DW3 -
+        // физический адрес таблицы команды.
+        let ct = phys(st.cmd_table.0.as_ptr());
+        let mut dw0 = (prdtl as u32) << 16 | 5; // младшие 4 бита: длина FIS в dword'ах
+        if command == ATA_WRITE_EXT {
+            dw0 |= 1 << 6; // W: запись
+        }
+        st.cmd_list.0.fill(0);
+        let le = &mut st.cmd_list.0[..32];
+        le[0..4].copy_from_slice(&dw0.to_le_bytes());
+        le[8..12].copy_from_slice(&(ct as u32).to_le_bytes());
+        le[12..16].copy_from_slice(&((ct >> 32) as u32).to_le_bytes());
+        le[28..32].copy_from_slice(&(command as u32).to_le_bytes()); // DW7: код команды
 
-    FIS_AREA.0.fill(0);
-    prt_set(P_IS, 0xFFFF_FFFF);
-    prt_set(P_CI, 1);
+        st.fis_area.0.fill(0);
+    });
+    prt_set(port, P_IS, 0xFFFF_FFFF);
+    prt_set(port, P_CI, 1);
 
     // Ждём отработки: HBA ставит бит в PxIS, когда команда завершилась
     // (D2H Register FIS) или провалилась (Task File Error). Status FIS может
     // прийти с ещё выставленным BSY - тогда ждём следующего.
     let mut bits = 0;
     let mut st = 0u8;
-    for _ in 0..SPIN {
-        bits = prt(P_IS);
+    let mut w = crate::halt::Wait::new(5000, SPIN as u32);
+    while !w.expired() {
+        bits = prt(port, P_IS);
         if bits & IS_DONE == 0 {
-            core::hint::spin_loop();
+            w.step();
             continue;
         }
-        prt_set(P_IS, 0xFFFF_FFFF);
-        st = (prt(P_TFDATA) & 0xFF) as u8;
+        prt_set(port, P_IS, 0xFFFF_FFFF);
+        st = (prt(port, P_TFDATA) & 0xFF) as u8;
         if st & ST_BSY == 0 {
             break;
         }
+        w.step();
     }
-    prt_set(P_IS, 0xFFFF_FFFF);
+    prt_set(port, P_IS, 0xFFFF_FFFF);
     if bits & IS_DONE == 0 {
         diag(&alloc::format!(
             "cmd {:02x} lba={} cnt={} timeout (pxis={:08x})",
@@ -389,7 +427,7 @@ unsafe fn run_cmd(command: u8, feature: u8, lba: u64, count: u16, data: bool) ->
             count,
             bits,
             st,
-            (prt(P_TFDATA) >> 8) as u8
+            (prt(port, P_TFDATA) >> 8) as u8
         ));
         return Err(());
     }
@@ -398,23 +436,26 @@ unsafe fn run_cmd(command: u8, feature: u8, lba: u64, count: u16, data: bool) ->
 
 /// Перезапуск порта после ошибки команды: иначе следующая команда уйдёт в
 /// движок, который HBA не смог довести до конца.
-unsafe fn port_recover() {
-    let index = (PORT - (MMIO + PORT_BASE)) / PORT_STRIDE;
-    let _ = port_stop();
-    let err = prt(P_SERR);
+unsafe fn port_recover(mmio: usize, port: usize) {
+    let index = (port - (mmio + PORT_BASE)) / PORT_STRIDE;
+    let _ = port_stop(port);
+    let err = prt(port, P_SERR);
     if err != 0 {
-        prt_set(P_SERR, err);
+        prt_set(port, P_SERR, err);
     }
-    if !port_start(index) {
-        if index < MAX_PORTS {
-            PORT_CAP[index] = None;
-        }
+    let (clb, fb) = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        (phys(st.cmd_list.0.as_ptr()), phys(st.fis_area.0.as_ptr()))
+    });
+    if !port_start(port, clb, fb) && index < MAX_PORTS {
+        crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| AHCI.get(g).port_cap[index] = None);
     }
 }
 
 /// Ищет SATA-контроллер, поднимает первый порт с диском и снимает ёмкость.
 /// Вызывается один раз при загрузке, до первого обращения к ФС.
 pub fn init() -> bool {
+    let _lock = Lock::take();
     unsafe {
         let Some(ctrl) = crate::pci::find_sata() else {
             diag("no sata controller on pci bus 0");
@@ -430,7 +471,8 @@ pub fn init() -> bool {
             diag("cannot map abar into kernel space");
             return false;
         };
-        MMIO = mmio as usize;
+        let mmio = mmio as usize;
+        crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| AHCI.get(g).mmio = mmio);
 
         diag(&alloc::format!("mmio mapped at {:x}", mmio));
 
@@ -439,24 +481,27 @@ pub fn init() -> bool {
         crate::pci::write_u16(ctrl.bus, ctrl.slot, ctrl.func, 0x04, cmd | 0x0006);
 
         // Программный сброс контроллера: обнуляет состояние, оставленное BIOS.
-        hba_set(HBA_GHC, hba(HBA_GHC) | GHC_HR);
-        for i in 0..SPIN {
-            if hba(HBA_GHC) & GHC_HR == 0 {
+        hba_set(mmio, HBA_GHC, hba(mmio, HBA_GHC) | GHC_HR);
+        let mut w = crate::halt::Wait::new(5000, SPIN as u32);
+        let mut reset_done = false;
+        while !w.expired() {
+            if hba(mmio, HBA_GHC) & GHC_HR == 0 {
                 diag("hba reset done");
+                reset_done = true;
                 break;
             }
-            if i == SPIN - 1 {
-                diag("hba reset timeout");
-            }
-            core::hint::spin_loop();
+            w.step();
         }
-        hba_set(HBA_GHC, GHC_AHCI_EN);
-        hba_set(HBA_IS, 0xFFFF_FFFF);
+        if !reset_done {
+            diag("hba reset timeout");
+        }
+        hba_set(mmio, HBA_GHC, GHC_AHCI_EN);
+        hba_set(mmio, HBA_IS, 0xFFFF_FFFF);
 
         // Порты реализованы: 0x1f в младших битах CAP, битовая карта в PI.
-        let cap = hba(HBA_CAP);
+        let cap = hba(mmio, HBA_CAP);
         let max_ports = ((cap & 0x1F) + 1) as usize;
-        let impl_mask = hba(HBA_PI);
+        let impl_mask = hba(mmio, HBA_PI);
         diag(&alloc::format!(
             "cap={:08x} pi={:08x} ports={} impl={:08x}",
             cap,
@@ -464,6 +509,10 @@ pub fn init() -> bool {
             max_ports,
             impl_mask
         ));
+        let (clb, fb) = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+            let st = AHCI.get(g);
+            (phys(st.cmd_list.0.as_ptr()), phys(st.fis_area.0.as_ptr()))
+        });
         // Сканируем ВСЕ реализованные порты, а не только первый с диском:
         // установщику нужен список устройств, чтобы дать выбрать цель.
         let mut found = false;
@@ -471,28 +520,33 @@ pub fn init() -> bool {
             if impl_mask & (1 << index) == 0 {
                 continue;
             }
-            if !port_start(index) {
+            let port = mmio + PORT_BASE + index * PORT_STRIDE;
+            if !port_start(port, clb, fb) {
                 diag(&alloc::format!("port {} did not start", index));
                 continue;
             }
-            match identify() {
+            match identify(port) {
                 Some(id) => {
-                    PORT_CAP[index] = Some(id.sectors);
-                    PORT_MODEL[index] = id.model;
-                    PORT_SERIAL[index] = id.serial;
+                    crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+                        let st = AHCI.get(g);
+                        st.port_cap[index] = Some(id.sectors);
+                        st.port_model[index] = id.model;
+                        st.port_serial[index] = id.serial;
+                    });
                     found = true;
                     diag(&alloc::format!("port {} disk, {} sectors", index, id.sectors));
                 }
                 None => {
                     diag(&alloc::format!("port {} no disk (identify failed)", index));
-                    let _ = port_stop();
+                    let _ = port_stop(port);
                 }
             }
         }
         if found {
             // Устройство по умолчанию - первый порт с диском.
+            let caps = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| AHCI.get(g).port_cap);
             for index in 0..MAX_PORTS {
-                if PORT_CAP[index].is_some() {
+                if caps[index].is_some() {
                     select(index);
                     break;
                 }
@@ -502,21 +556,37 @@ pub fn init() -> bool {
     }
 }
 
-/// IDENTIFY DEVICE: 256 слов. Ёмкость - LBA48 (слова 100-103), если диск его
-/// держит, иначе LBA28 (слова 60-61).
-unsafe fn identify_sectors() -> Option<u64> {
-    identify().map(|id| id.sectors)
-}
-
 /// Строковые поля IDENTIFY: модель (слова 27-46) и серийный номер (10-19).
 /// В словах символы идут вперемешку старшим байтом, поэтому каждый байт
 /// берётся «через один».
 pub fn model() -> alloc::string::String {
-    unsafe { str_of(&PORT_MODEL[SELECTED]) }
+    let bytes = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        if st.selected < MAX_PORTS {
+            Some(st.port_model[st.selected])
+        } else {
+            None
+        }
+    });
+    match bytes {
+        Some(b) => unsafe { str_of(&b) },
+        None => alloc::string::String::new(),
+    }
 }
 
 pub fn serial() -> alloc::string::String {
-    unsafe { str_of(&PORT_SERIAL[SELECTED]) }
+    let bytes = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        if st.selected < MAX_PORTS {
+            Some(st.port_serial[st.selected])
+        } else {
+            None
+        }
+    });
+    match bytes {
+        Some(b) => unsafe { str_of(&b) },
+        None => alloc::string::String::new(),
+    }
 }
 
 /// Санитайзер: непечатные байты выбрасываем, пробелы по краям поджимаем.
@@ -534,29 +604,34 @@ unsafe fn str_of(b: &[u8; STR_LEN]) -> alloc::string::String {
     alloc::string::ToString::to_string(out.trim())
 }
 
-unsafe fn identify() -> Option<IdentifyInfo> {
-    if run_cmd(ATA_IDENTIFY, 0, 0, 1, true).is_err() {
+unsafe fn identify(port: usize) -> Option<IdentifyInfo> {
+    if run_cmd(port, ATA_IDENTIFY, 0, 0, 1, true).is_err() {
         return None;
     }
-    let word = |i: usize| -> u16 { u16::from_le_bytes([DMA.0[i * 2], DMA.0[i * 2 + 1]]) };
-    let mut sectors = (word(60) as u64) | ((word(61) as u64) << 16);
-    // Word 83: бит 10 - поддержка LBA48, бит 15 - данные 82/83 валидны.
-    if word(83) & 0x4000 == 0x4000 && word(83) & (1 << 10) != 0 {
-        let lba48 = (word(100) as u64)
-            | ((word(101) as u64) << 16)
-            | ((word(102) as u64) << 32)
-            | ((word(103) as u64) << 48);
-        if lba48 != 0 && lba48 != u64::MAX {
-            sectors = lba48;
+    crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        let word = |i: usize| -> u16 {
+            u16::from_le_bytes([st.dma.0[i * 2], st.dma.0[i * 2 + 1]])
+        };
+        let mut sectors = (word(60) as u64) | ((word(61) as u64) << 16);
+        // Word 83: бит 10 - поддержка LBA48, бит 15 - данные 82/83 валидны.
+        if word(83) & 0x4000 == 0x4000 && word(83) & (1 << 10) != 0 {
+            let lba48 = (word(100) as u64)
+                | ((word(101) as u64) << 16)
+                | ((word(102) as u64) << 32)
+                | ((word(103) as u64) << 48);
+            if lba48 != 0 && lba48 != u64::MAX {
+                sectors = lba48;
+            }
         }
-    }
-    if sectors == 0 {
-        return None;
-    }
-    Some(IdentifyInfo {
-        sectors,
-        model: ata_string(&word, 27, 20),
-        serial: ata_string(&word, 10, 10),
+        if sectors == 0 {
+            return None;
+        }
+        Some(IdentifyInfo {
+            sectors,
+            model: ata_string(&word, 27, 20),
+            serial: ata_string(&word, 10, 10),
+        })
     })
 }
 
@@ -583,50 +658,55 @@ pub fn ata_string(word: &dyn Fn(usize) -> u16, first: usize, words: usize) -> [u
 
 /// Есть ли диск за выбранным портом AHCI.
 pub fn present() -> bool {
-    unsafe { SELECTED < MAX_PORTS && PORT_CAP[SELECTED].is_some() }
+    crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        st.selected < MAX_PORTS && st.port_cap[st.selected].is_some()
+    })
 }
 
 /// Ёмкость выбранного диска в секторах по 512 байт.
 pub fn capacity_sectors() -> Option<u64> {
-    unsafe {
-        if SELECTED < MAX_PORTS {
-            PORT_CAP[SELECTED]
+    crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        if st.selected < MAX_PORTS {
+            st.port_cap[st.selected]
         } else {
             None
         }
-    }
+    })
 }
 
 /// Выбирает порт как активное устройство. Все порты уже подняты при init(),
 /// поэтому повторный port_start не нужен: достаточно переставить PORT.
 /// false - порт не реализован или за ним нет диска.
 pub fn select(index: usize) -> bool {
-    unsafe {
-        if index >= MAX_PORTS || MMIO == 0 || PORT_CAP[index].is_none() {
+    crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        if index >= MAX_PORTS || st.mmio == 0 || st.port_cap[index].is_none() {
             return false;
         }
-        if SELECTED != index {
-            PORT = MMIO + PORT_BASE + index * PORT_STRIDE;
+        if st.selected != index {
+            let port = st.mmio + PORT_BASE + index * PORT_STRIDE;
+            st.port = port;
             // Гасим возможные остатки ошибок PHY и IRQ прошлого порта.
-            let serr = prt(P_SERR);
+            let serr = prt(port, P_SERR);
             if serr != 0 {
-                prt_set(P_SERR, serr);
+                prt_set(port, P_SERR, serr);
             }
-            prt_set(P_IS, 0xFFFF_FFFF);
+            prt_set(port, P_IS, 0xFFFF_FFFF);
         }
-        SELECTED = index;
+        st.selected = index;
         true
-    }
+    })
 }
 
 /// Порты с дисками: (индекс, ёмкость в секторах). Порядок - по индексу.
 pub fn disks() -> alloc::vec::Vec<(usize, u64)> {
+    let caps = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| AHCI.get(g).port_cap);
     let mut out = alloc::vec::Vec::new();
-    unsafe {
-        for index in 0..MAX_PORTS {
-            if let Some(sectors) = PORT_CAP[index] {
-                out.push((index, sectors));
-            }
+    for index in 0..MAX_PORTS {
+        if let Some(sectors) = caps[index] {
+            out.push((index, sectors));
         }
     }
     out
@@ -639,19 +719,21 @@ pub fn read_sectors(lba: u64, count: u16, buf: &mut [u8]) -> Result<(), ()> {
         return Err(());
     }
     let _lock = Lock::take();
+    let port = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| AHCI.get(g).port);
     let mut done = 0usize;
     while done < count as usize {
         let n = core::cmp::min(count as usize - done, MAX_XFER_SECTORS);
         unsafe {
-            if run_cmd(ATA_READ_EXT, 1, lba + done as u64, n as u16, true).is_err() {
-                port_recover();
+            if run_cmd(port, ATA_READ_EXT, 1, lba + done as u64, n as u16, true).is_err() {
+                recover_port();
                 return Err(());
             }
         }
         let off = done * 512;
-        unsafe {
-            buf[off..off + n * 512].copy_from_slice(&DMA.0[..n * 512]);
-        }
+        crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+            let st = AHCI.get(g);
+            buf[off..off + n * 512].copy_from_slice(&st.dma.0[..n * 512]);
+        });
         done += n;
     }
     Ok(())
@@ -665,15 +747,18 @@ pub fn write_sectors(lba: u64, count: u16, buf: &[u8]) -> Result<(), ()> {
         return Err(());
     }
     let _lock = Lock::take();
+    let port = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| AHCI.get(g).port);
     let mut done = 0usize;
     while done < count as usize {
         let n = core::cmp::min(count as usize - done, MAX_XFER_SECTORS);
+        crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+            let st = AHCI.get(g);
+            st.dma.0[..n * 512]
+                .copy_from_slice(&buf[done * 512..done * 512 + n * 512]);
+        });
         unsafe {
-            DMA.0[..n * 512].copy_from_slice(&buf[done * 512..done * 512 + n * 512]);
-        }
-        unsafe {
-            if run_cmd(ATA_WRITE_EXT, 1, lba + done as u64, n as u16, true).is_err() {
-                port_recover();
+            if run_cmd(port, ATA_WRITE_EXT, 1, lba + done as u64, n as u16, true).is_err() {
+                recover_port();
                 return Err(());
             }
         }
@@ -685,11 +770,22 @@ pub fn write_sectors(lba: u64, count: u16, buf: &[u8]) -> Result<(), ()> {
 /// Сброс внутреннего кэша диска (ATA CACHE FLUSH / FLUSH DMA EXT).
 pub fn flush_disk() -> Result<(), ()> {
     let _lock = Lock::take();
+    let port = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| AHCI.get(g).port);
     unsafe {
-        if run_cmd(ATA_FLUSH, 0, 0, 0, false).is_err() {
-            port_recover();
+        if run_cmd(port, ATA_FLUSH, 0, 0, 0, false).is_err() {
+            recover_port();
             return Err(());
         }
     }
     Ok(())
+}
+
+unsafe fn recover_port() {
+    let (mmio, port) = crate::sync::locked_with_kind::<crate::sync::AhciLock, _>(|g| {
+        let st = AHCI.get(g);
+        (st.mmio, st.port)
+    });
+    if mmio != 0 && port != 0 {
+        port_recover(mmio, port);
+    }
 }

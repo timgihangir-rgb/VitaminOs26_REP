@@ -83,6 +83,7 @@ const FADT_MAX_LEN: usize = 0x400;
 const FADT_MIN_LEN: usize = 0x30;
 
 /// Что мы вытащили из FADT.
+#[derive(Clone, Copy)]
 pub struct Fadt {
     /// Порт PM1a_CNT (0 - не нашли).
     pub pm1a_block: u16,
@@ -92,9 +93,9 @@ pub struct Fadt {
     pub reset_value: u16,
 }
 
-static mut FADT: Option<Fadt> = None;
-static mut MADT_APIC_IDS: [u32; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
-static mut MADT_APIC_COUNT: usize = 0;
+static FADT: crate::sync::Cell<Option<Fadt>> = crate::sync::Cell::new(None);
+static MADT_APIC: crate::sync::Cell<([u32; crate::smp::MAX_CPUS], usize)> =
+    crate::sync::Cell::new(([0; crate::smp::MAX_CPUS], 0));
 
 // ---------------------------------------------------------------------------
 // Чтение физической памяти
@@ -279,7 +280,8 @@ unsafe fn find_fadt_in_root(root: u64, len: u64) -> Option<u64> {
 
 /// Разбирает MADT: сохраняет APIC ID включённых процессоров (type 0 и 9).
 unsafe fn parse_madt(p: u64) {
-    MADT_APIC_COUNT = 0;
+    let mut ids = [0u32; crate::smp::MAX_CPUS];
+    let mut count = 0usize;
     let len = rd32(p + FADT_LENGTH) as u64;
     if len < 44 || len > 0x10000 {
         return;
@@ -306,28 +308,30 @@ unsafe fn parse_madt(p: u64) {
         }
         if let Some(id) = id {
             let mut dup = false;
-            for i in 0..MADT_APIC_COUNT {
-                if MADT_APIC_IDS[i] == id {
+            for i in 0..count {
+                if ids[i] == id {
                     dup = true;
                     break;
                 }
             }
-            if !dup && MADT_APIC_COUNT < MADT_APIC_IDS.len() {
-                MADT_APIC_IDS[MADT_APIC_COUNT] = id;
-                MADT_APIC_COUNT += 1;
+            if !dup && count < ids.len() {
+                ids[count] = id;
+                count += 1;
             }
         }
         off += elen;
     }
+    crate::sync::locked_with(|g| *MADT_APIC.get(g) = (ids, count));
 }
 
 /// Копирует найденные MADT APIC ID в буфер, возвращает их количество.
 pub fn apic_ids(out: &mut [u32]) -> usize {
-    unsafe {
-        let n = MADT_APIC_COUNT.min(out.len());
-        out[..n].copy_from_slice(&MADT_APIC_IDS[..n]);
+    crate::sync::locked_with(|g| {
+        let (ids, count) = *MADT_APIC.get(g);
+        let n = count.min(out.len());
+        out[..n].copy_from_slice(&ids[..n]);
         n
-    }
+    })
 }
 
 unsafe fn find_fadt() -> Option<u64> {
@@ -391,18 +395,20 @@ unsafe fn reset_from_fadt(p: u64) -> (u16, u16) {
 /// Находит FADT и запоминает разобранные поля. Возвращает false, если ACPI
 /// нет или FADT не читается - тогда `shutdown` перейдёт к запасным способам.
 pub fn init() -> bool {
-    unsafe {
-        MADT_APIC_COUNT = 0;
+    crate::sync::locked_with(|g| *MADT_APIC.get(g) = ([0; crate::smp::MAX_CPUS], 0));
+    let found = unsafe {
         if let Some(p) = find_fadt() {
             let pm1a = pm1a_from_fadt(p).unwrap_or(0);
             let (reset_reg, reset_val) = reset_from_fadt(p);
-            FADT = Some(Fadt {
-                pm1a_block: pm1a,
-                reset_register: reset_reg,
-                reset_value: reset_val,
+            crate::sync::locked_with(|g| {
+                *FADT.get(g) = Some(Fadt {
+                    pm1a_block: pm1a,
+                    reset_register: reset_reg,
+                    reset_value: reset_val,
+                });
             });
         } else {
-            FADT = None;
+            crate::sync::locked_with(|g| *FADT.get(g) = None);
         }
         // MADT нужен для SMP независимо от того, нашёлся ли FADT.
         if let Some(rsdp) = find_rsdp() {
@@ -421,12 +427,13 @@ pub fn init() -> bool {
                 }
             }
         }
-        FADT.is_some()
-    }
+        crate::sync::locked_with(|g| FADT.get(g).is_some())
+    };
+    found
 }
 
-fn fadt() -> Option<&'static Fadt> {
-    unsafe { (*core::ptr::addr_of!(FADT)).as_ref() }
+fn fadt() -> Option<Fadt> {
+    crate::sync::locked_with(|g| *FADT.get(g))
 }
 
 /// Порт PM1a_CNT, если FADT его объявил.

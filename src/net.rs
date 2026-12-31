@@ -2,10 +2,11 @@
 //! + TCP-клиент (один активный сокет, ECMA-стиль: строго in-order приём
 //! с выбросом дубликатов/пропусков — пир ретрамитит сам, мы только ACKим).
 //!
-//! TCP живёт в статике и продвигается каждым вызовом ABI-функций
-//! (net_connect/net_send/net_recv/net_close), которые делают rx_poll():
-//! сисколы НЕ блокируют диспетчер, программа сама крутит цикл
-//! connect/recv со `sleep`-отпуском CPU до получения EAGAIN-результата.
+//! TCP живёт в статике и продвигается фоновой задачей `netrx` (`run`),
+//! которая раз в пару тиков делает rx_poll(), а также вызовами ABI-функций
+//! (net_connect/net_send/net_recv/net_close): сисколы НЕ блокируют диспетчер,
+//! программа сама крутит цикл connect/recv со `sleep`-отпуском CPU до
+//! получения EAGAIN-результата.
 //! Результаты ABI: 0 = ок, NET_EAGAIN(-2) = ещё в процессе/нет данных,
 //! NET_EOF(-1) = данные закончились (FIN получен), NET_ERR(-3) = ошибка/RST.
 //!
@@ -22,10 +23,14 @@
 //!   триггером передачи (QEMU передаёт синхронно). Бит 13 (TxHostOwns =
 //!   0x2000) ставить НЕЛЬЗЯ: с ним эмуляция отказывается передавать.
 //!   Завершение — когда чип выставит TxHostOwns;
-//! - прерывания не используем (IMR = 0), приём опросом из shell-команды
-//!   `ping`. Реентерабельности нет: единственный потребитель — шелл.
+//! - прерывания не используем (IMR = 0), приём опрашивает фоновая задача
+//!   `netrx` и сетевые вызовы.
+//! shortcut: опрос вместо IRQ — потолок в 1-2 мс задержки; следующий шаг —
+//! включить IMR и будить worker из обработчика IRQ.
 
 use crate::memory::PHYS_MEM_OFFSET;
+use crate::sync::{Cell, Once};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use x86_64::instructions::port::Port;
 
 // ─── Смещения регистров от I/O base ─────────────────────────────────────────
@@ -70,26 +75,61 @@ pub fn own_ip() -> [u8; 4] {
 #[repr(align(16))]
 struct RxBuf([u8; RX_RING_SIZE + 16]);
 
-static mut RX_RING: RxBuf = RxBuf([0; RX_RING_SIZE + 16]);
-static mut TX_BUF: [u8; 1600] = [0; 1600];
-/// Сборка кадра, перенесённого чипом через конец кольца (см. rx_poll).
-static mut RX_FRAME: [u8; 2048] = [0; 2048];
+/// Приёмное/передающее состояние контроллера и DMA-буферы.
+struct NetTx {
+    rx_ring: RxBuf,
+    tx_buf: [u8; 1600],
+    /// Сборка кадра, перенесённого чипом через конец кольца (см. rx_poll).
+    rx_frame: [u8; 2048],
+    rx_cur: usize,
+    next_tx_desc: u32,
+}
 
-static mut IO_BASE: u16 = 0;
-static mut MAC: [u8; 6] = [0; 6];
-static mut RX_CUR: usize = 0;
-static mut INITIALIZED: bool = false;
-static mut NEXT_TX_DESC: u32 = 0;
+impl NetTx {
+    const fn new() -> NetTx {
+        NetTx {
+            rx_ring: RxBuf([0; RX_RING_SIZE + 16]),
+            tx_buf: [0; 1600],
+            rx_frame: [0; 2048],
+            rx_cur: 0,
+            next_tx_desc: 0,
+        }
+    }
+}
+
+static NET_TX: Cell<NetTx, crate::sync::NetLock> = Cell::new(NetTx::new());
+static IO_BASE: AtomicU16 = AtomicU16::new(0);
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static MAC: Once<[u8; 6]> = Once::new();
 
 // Флаги ответов ping-сессии (живут в shell-потоке, конкурентности нет)
-static mut GOT_ICMP: bool = false;
-static mut ICMP_SRC: [u8; 4] = [0; 4];
+static GOT_ICMP: AtomicBool = AtomicBool::new(false);
+static ICMP_SRC: Cell<[u8; 4], crate::sync::NetLock> = Cell::new([0; 4]);
 
 // ─── ARP-кэш и маршрутизация ────────────────────────────────────────────────
 const ARP_SLOTS: usize = 4;
-static mut ARP_IP: [[u8; 4]; ARP_SLOTS] = [[0; 4]; ARP_SLOTS];
-static mut ARP_MAC: [[u8; 6]; ARP_SLOTS] = [[0; 6]; ARP_SLOTS];
-static mut ARP_TICK: [u64; ARP_SLOTS] = [0; ARP_SLOTS];
+
+struct ArpCache {
+    ip: [[u8; 4]; ARP_SLOTS],
+    mac: [[u8; 6]; ARP_SLOTS],
+    tick: [u64; ARP_SLOTS],
+}
+
+impl ArpCache {
+    const fn new() -> ArpCache {
+        ArpCache {
+            ip: [[0; 4]; ARP_SLOTS],
+            mac: [[0; 6]; ARP_SLOTS],
+            tick: [0; ARP_SLOTS],
+        }
+    }
+}
+
+static ARP: Cell<ArpCache, crate::sync::NetLock> = Cell::new(ArpCache::new());
+
+fn our_mac() -> [u8; 6] {
+    MAC.get_ref().copied().unwrap_or([0; 6])
+}
 
 /// Лежит ли ip в нашей подсети (`net.ip` + `net.prefix`).
 fn in_local_net(ip: &[u8; 4]) -> bool {
@@ -121,51 +161,57 @@ fn arp_next_hop(ip: &[u8; 4]) -> [u8; 4] {
 }
 
 /// Свежая запись кэша для ip (0 = записи нет).
-unsafe fn arp_lookup(ip: &[u8; 4]) -> [u8; 6] {
+fn arp_lookup(ip: &[u8; 4]) -> [u8; 6] {
     let now = crate::scheduler::ticks();
     let ttl = crate::config::net_arp_ttl();
-    for i in 0..ARP_SLOTS {
-        if ARP_IP[i] == *ip && now.saturating_sub(ARP_TICK[i]) < ttl {
-            return ARP_MAC[i];
+    crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+        let arp = ARP.get(g);
+        for i in 0..ARP_SLOTS {
+            if arp.ip[i] == *ip && now.saturating_sub(arp.tick[i]) < ttl {
+                return arp.mac[i];
+            }
         }
-    }
-    [0; 6]
+        [0; 6]
+    })
 }
 
 /// Запомнить развязку из ARP-ответа (перезаписывая слот с тем же ip).
-unsafe fn arp_learn(ip: &[u8; 4], mac: &[u8; 6]) {
+fn arp_learn(ip: &[u8; 4], mac: &[u8; 6]) {
     let now = crate::scheduler::ticks();
     let ttl = crate::config::net_arp_ttl();
-    for i in 0..ARP_SLOTS {
-        if ARP_IP[i] == *ip && now.saturating_sub(ARP_TICK[i]) < ttl {
-            ARP_MAC[i].copy_from_slice(mac);
-            ARP_TICK[i] = now;
+    crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+        let arp = ARP.get(g);
+        for i in 0..ARP_SLOTS {
+            if arp.ip[i] == *ip && now.saturating_sub(arp.tick[i]) < ttl {
+                arp.mac[i].copy_from_slice(mac);
+                arp.tick[i] = now;
+                return;
+            }
+        }
+        for i in 0..ARP_SLOTS {
+            if arp.ip[i] != [0; 4] && now.saturating_sub(arp.tick[i]) < ttl {
+                continue; // занята живая запись — вытесняем только устаревшую
+            }
+            arp.ip[i].copy_from_slice(ip);
+            arp.mac[i].copy_from_slice(mac);
+            arp.tick[i] = now;
             return;
         }
-    }
-    for i in 0..ARP_SLOTS {
-        if ARP_IP[i] != [0; 4] && now.saturating_sub(ARP_TICK[i]) < ttl {
-            continue; // занята живая запись — вытесняем только устаревшую
+        // Кэш полон живых записей: затираем самую старую.
+        let mut oldest = 0;
+        for i in 1..ARP_SLOTS {
+            if arp.tick[i] < arp.tick[oldest] {
+                oldest = i;
+            }
         }
-        ARP_IP[i].copy_from_slice(ip);
-        ARP_MAC[i].copy_from_slice(mac);
-        ARP_TICK[i] = now;
-        return;
-    }
-    // Кэш полон живых записей: затираем самую старую.
-    let mut oldest = 0;
-    for i in 1..ARP_SLOTS {
-        if ARP_TICK[i] < ARP_TICK[oldest] {
-            oldest = i;
-        }
-    }
-    ARP_IP[oldest].copy_from_slice(ip);
-    ARP_MAC[oldest].copy_from_slice(mac);
-    ARP_TICK[oldest] = now;
+        arp.ip[oldest].copy_from_slice(ip);
+        arp.mac[oldest].copy_from_slice(mac);
+        arp.tick[oldest] = now;
+    });
 }
 
 /// Развязка для ip: из кэша либо ARP-запрос и ожидание ответа.
-unsafe fn arp_resolve(ip: &[u8; 4], timeout: u64) -> Option<[u8; 6]> {
+fn arp_resolve(ip: &[u8; 4], timeout: u64) -> Option<[u8; 6]> {
     let mac = arp_lookup(ip);
     if mac != [0; 6] {
         return Some(mac);
@@ -250,12 +296,12 @@ impl Socket {
     }
 }
 
-static mut SOCKETS: [Option<Socket>; MAX_SOCKETS] = [
+static SOCKETS: Cell<[Option<Socket>; MAX_SOCKETS], crate::sync::NetLock> = Cell::new([
     None, None, None, None,
     None, None, None, None,
     None, None, None, None,
     None, None, None, None,
-];
+]);
 
 pub type SocketId = usize;
 
@@ -263,8 +309,9 @@ fn with_socket<R>(id: SocketId, f: impl FnOnce(&Socket) -> R) -> Option<R> {
     if id >= MAX_SOCKETS {
         return None;
     }
-    crate::sync::locked(|| unsafe {
-        SOCKETS[id].as_ref().map(f)
+    crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+        let sockets = SOCKETS.get(g);
+        sockets[id].as_ref().map(f)
     })
 }
 
@@ -272,49 +319,64 @@ fn with_socket_mut<R>(id: SocketId, f: impl FnOnce(&mut Socket) -> R) -> Option<
     if id >= MAX_SOCKETS {
         return None;
     }
-    crate::sync::locked(|| unsafe {
-        SOCKETS[id].as_mut().map(f)
+    crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+        let sockets = SOCKETS.get(g);
+        sockets[id].as_mut().map(f)
     })
 }
 
 fn alloc_socket() -> Option<SocketId> {
-    crate::sync::locked(|| unsafe {
+    // Буфер сокета (96 КиБ) выделяем до IRQ-лока: под NetLock аллокации
+    // из кучи запрещены.
+    let mut fresh = Some(Socket::new());
+    let slot = crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+        let sockets = SOCKETS.get(g);
         for i in 0..MAX_SOCKETS {
-            if SOCKETS[i].is_none() {
-                SOCKETS[i] = Some(Socket::new());
+            if sockets[i].is_none() {
+                sockets[i] = fresh.take();
                 return Some(i);
             }
         }
         None
-    })
+    });
+    if slot.is_none() {
+        drop(fresh);
+    }
+    slot
 }
 
 fn free_socket(id: SocketId) {
-    crate::sync::locked(|| unsafe {
+    let old = crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
         if id < MAX_SOCKETS {
-            SOCKETS[id] = None;
+            SOCKETS.get(g)[id].take()
+        } else {
+            None
         }
     });
+    drop(old);
 }
 
 // ─── Доступ к портам чипа ───────────────────────────────────────────────────
+fn io_base() -> u16 {
+    IO_BASE.load(Ordering::Relaxed)
+}
 unsafe fn inb(reg: u16) -> u8 {
-    Port::<u8>::new(IO_BASE + reg).read()
+    Port::<u8>::new(io_base() + reg).read()
 }
 unsafe fn inw(reg: u16) -> u16 {
-    Port::<u16>::new(IO_BASE + reg).read()
+    Port::<u16>::new(io_base() + reg).read()
 }
 unsafe fn inl(reg: u16) -> u32 {
-    Port::<u32>::new(IO_BASE + reg).read()
+    Port::<u32>::new(io_base() + reg).read()
 }
 unsafe fn outb(reg: u16, val: u8) {
-    Port::<u8>::new(IO_BASE + reg).write(val);
+    Port::<u8>::new(io_base() + reg).write(val);
 }
 unsafe fn outw(reg: u16, val: u16) {
-    Port::<u16>::new(IO_BASE + reg).write(val);
+    Port::<u16>::new(io_base() + reg).write(val);
 }
 unsafe fn outl(reg: u16, val: u32) {
-    Port::<u32>::new(IO_BASE + reg).write(val);
+    Port::<u32>::new(io_base() + reg).write(val);
 }
 
 /// Сбрасывает строки кэша в память: публикует TX-буфер перед «DMA-чтением»
@@ -354,9 +416,9 @@ pub fn init() -> bool {
     if !crate::config::net_enabled() {
         return false;
     }
-    unsafe {
-        if INITIALIZED {
-            return IO_BASE != 0;
+    crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| unsafe {
+        if INITIALIZED.load(Ordering::Acquire) {
+            return io_base() != 0;
         }
         let Some(dev) = crate::pci::find_device(0x10EC, 0x8139) else {
             return false;
@@ -371,36 +433,38 @@ pub fn init() -> bool {
         // уходят нулями. Ставим I/O | Memory | BusMaster (0x07).
         let cmd = crate::pci::read_u16(dev.bus, dev.slot, dev.func, 0x04);
         crate::pci::write_u16(dev.bus, dev.slot, dev.func, 0x04, cmd | 0x0007);
-        IO_BASE = (dev.bar0 & 0xFFFC) as u16;
-        INITIALIZED = true;
+        IO_BASE.store((dev.bar0 & 0xFFFC) as u16, Ordering::Release);
+        let mut mac = [0u8; 6];
         for i in 0..6 {
-            MAC[i] = inb(REG_IDR0 + i as u16);
+            mac[i] = inb(REG_IDR0 + i as u16);
         }
-        rtl_hw_init();
+        let _ = MAC.init(mac);
+        let st = NET_TX.get(g);
+        st.rx_cur = 0;
+        rtl_hw_init(st);
+        INITIALIZED.store(true, Ordering::Release);
         true
-    }
+    })
 }
 
 /// MAC-адрес карты (6 байт) или `None`, если rtl8139 не найдена.
 /// Для sysinfo/fetch: без этого программа ring 3 не может узнать даже то,
 /// что сетевой драйвер вообще поднялся.
 pub fn mac() -> Option<[u8; 6]> {
-    unsafe {
-        if INITIALIZED && IO_BASE != 0 {
-            Some(MAC)
-        } else {
-            None
-        }
+    if ready() {
+        MAC.get_ref().copied()
+    } else {
+        None
     }
 }
 
 /// Драйвер поднялся и карта на конфигурации rtl8139.
 pub fn ready() -> bool {
-    unsafe { INITIALIZED && IO_BASE != 0 }
+    INITIALIZED.load(Ordering::Acquire) && io_base() != 0
 }
 
 /// Последовательность конфигурации чипа (выверена по hw/net/rtl8139.c).
-unsafe fn rtl_hw_init() {
+unsafe fn rtl_hw_init(st: &mut NetTx) {
     // 1) Аппаратный сброс.
     outb(REG_CHIP_CMD, CMD_RESET);
     let mut spins = 0;
@@ -409,8 +473,8 @@ unsafe fn rtl_hw_init() {
     }
 
     // 2) Кольцо RX: физический адрес буфера.
-    RX_CUR = 0;
-    let rx_phys = (RX_RING.0.as_ptr() as u64 - PHYS_MEM_OFFSET) as u32;
+    st.rx_cur = 0;
+    let rx_phys = (st.rx_ring.0.as_ptr() as u64 - PHYS_MEM_OFFSET) as u32;
     outl(REG_RBSTART, rx_phys);
 
     // 3) Приём: свой unicast + broadcast + multicast, кольцо 8 КиБ.
@@ -431,119 +495,137 @@ unsafe fn rtl_hw_init() {
     outb(REG_CHIP_CMD, CMD_RX_ENB | CMD_TX_ENB);
 }
 
-/// Собирает Ethernet-кадр в TX_BUF: dst MAC + наш MAC + ethertype + payload.
+/// Собирает Ethernet-кадр в `st.tx_buf`: dst MAC + наш MAC + ethertype + payload.
 /// Возвращает длину кадра. Кадр НЕ паддится до минимума Ethernet: emulated
 /// slirp считает длину TCP-данных по длине кадра (а не по полю IP total-length),
 /// и байты паддинга читаются ему как «данные» потоков (они двигают rcv_nxt и
 /// приводят к отбрасыванию настоящих данных как out-of-order).
-unsafe fn build_eth(dst: &[u8; 6], ethertype: u16, payload: &[u8]) -> usize {
+unsafe fn build_eth(st: &mut NetTx, dst: &[u8; 6], ethertype: u16, payload: &[u8]) -> usize {
     let n = payload.len() + 14;
-    TX_BUF[..6].copy_from_slice(dst);
-    TX_BUF[6..12].copy_from_slice(&MAC);
-    TX_BUF[12..14].copy_from_slice(&ethertype.to_be_bytes());
-    TX_BUF[14..n].copy_from_slice(payload);
+    let mac = our_mac();
+    st.tx_buf[..6].copy_from_slice(dst);
+    st.tx_buf[6..12].copy_from_slice(&mac);
+    st.tx_buf[12..14].copy_from_slice(&ethertype.to_be_bytes());
+    st.tx_buf[14..n].copy_from_slice(payload);
     n
 }
 
-/// Отправляет кадр TX_BUF[..len] через «текущий» дескриптор. QEMU (в отличие от
-/// железа) передаёт ТОЛЬКО `currTxDesc` и после удачной передачи переходит к
-/// следующему дескриптору — поэтому драйвер ведёт свой счётчик и пишет в свой
-/// TSAD. Ждём TxHostOwns именно на своём дескрипторе.
-unsafe fn tx_send(len: usize) -> bool {
-    let mut len = len;
+/// Готовит кадр `st.tx_buf[..len]` к передаче через «текущий» дескриптор.
+/// QEMU (в отличие от железа) передаёт ТОЛЬКО `currTxDesc` и после удачной
+/// передачи переходит к следующему дескриптору — поэтому драйвер ведёт свой
+/// счётчик и пишет в свой TSAD. Возвращает номер дескриптора.
+unsafe fn tx_submit(st: &mut NetTx, mut len: usize) -> Option<u32> {
     // Ethernet требует кадр длиной НЕ МЕНЕЕ 60 байт (без FCS); короткие
     // добиваются нулями. Без этого первая половина TLS-записи (5 байт:
     // заголовок 16 03 03 00 c4) даёт кадр 14+20+20+5 = 59 байт, и QEMU/slirp
     // такой кадр доставляет не целиком: у сервера пропадал первый байт
     // ClientHello, и он отвечал alert вместо ServerHello.
     if len < 60 {
-        let n = core::cmp::min(60, TX_BUF.len());
+        let n = core::cmp::min(60, st.tx_buf.len());
         let mut i = len;
         while i < n {
-            TX_BUF[i] = 0;
+            st.tx_buf[i] = 0;
             i += 1;
         }
         len = n;
     }
     // Публикуем данные в гостевой памяти перед «DMA-чтением» эмулятора.
-    let buf = TX_BUF.as_ptr();
+    let buf = st.tx_buf.as_ptr();
     clflush_range(buf as usize, len);
-    let desc = NEXT_TX_DESC % 4;
+    let desc = st.next_tx_desc % 4;
     let phys = (buf as u64 - PHYS_MEM_OFFSET) as u32;
     // TxAddr-регистр для этого дескриптора.
     outl(REG_TX_ADDR0 + 4 * desc as u16, phys);
     // Запись длины в свой TSAD — триггер передачи (QEMU передаёт синхронно).
     outl(REG_TX_STATUS0 + 4 * desc as u16, len as u32);
-    let mut spins = 0;
-    while (inl(REG_TX_STATUS0 + 4 * desc as u16) & TX_HOST_OWNS) == 0 {
-        spins += 1;
-        if spins > 1_000_000 {
+    Some(desc)
+}
+
+/// Сериализует отправителей: спящий лок вместо KERNEL_LOCK, чтобы ожидание
+/// железа шло с включёнными прерываниями и не жгло CPU.
+static TX_LOCK: crate::scheduler::TaskLock =
+    crate::scheduler::TaskLock::named(5, crate::scheduler::task_rank::NET_TX, "net_tx");
+
+/// Забирает TX_LOCK у остановленной задачи (kill/reap/pause).
+pub unsafe fn reclaim_lock(pid: usize) -> bool {
+    TX_LOCK.reclaim_quiesced(pid)
+}
+
+/// Собирает и отправляет один Ethernet-кадр, не отпуская TX-буфер.
+fn send_frame(dst: &[u8; 6], ethertype: u16, payload: &[u8]) -> bool {
+    let _tx = TX_LOCK.acquire();
+    let Some(desc) = crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| unsafe {
+        let st = NET_TX.get(g);
+        let len = build_eth(st, dst, ethertype, payload);
+        tx_submit(st, len)
+    }) else {
+        return false;
+    };
+    let status = REG_TX_STATUS0 + 4 * desc as u16;
+    let mut w = crate::halt::Wait::new(1000, 1_000_000);
+    while unsafe { inl(status) } & TX_HOST_OWNS == 0 {
+        if w.expired() {
             return false;
         }
+        w.step();
     }
-    let ts = inl(REG_TX_STATUS0 + 4 * desc as u16);
-    if (ts & TX_STAT_OK) != 0 {
-        NEXT_TX_DESC += 1;
-        true
-    } else {
-        false
+    let ts = unsafe { inl(status) };
+    if (ts & TX_STAT_OK) == 0 {
+        return false;
     }
+    crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| NET_TX.get(g).next_tx_desc += 1);
+    true
 }
 
 /// ARP-запрос «кто имеет target_ip?» (broadcast).
 fn arp_request(target_ip: &[u8; 4]) -> bool {
-    unsafe {
-        let mut pkt = [0u8; 28];
-        pkt[0..2].copy_from_slice(&1u16.to_be_bytes()); // htype = Ethernet
-        pkt[2..4].copy_from_slice(&0x0800u16.to_be_bytes()); // ptype = IPv4
-        pkt[4] = 6; // hlen
-        pkt[5] = 4; // plen
-        pkt[6..8].copy_from_slice(&1u16.to_be_bytes()); // oper = request
-        pkt[8..14].copy_from_slice(&MAC);
-        pkt[14..18].copy_from_slice(&own_ip());
-        pkt[24..28].copy_from_slice(target_ip);
-        let len = build_eth(&[0xFF; 6], 0x0806, &pkt);
-        tx_send(len)
-    }
+    let mut pkt = [0u8; 28];
+    pkt[0..2].copy_from_slice(&1u16.to_be_bytes()); // htype = Ethernet
+    pkt[2..4].copy_from_slice(&0x0800u16.to_be_bytes()); // ptype = IPv4
+    pkt[4] = 6; // hlen
+    pkt[5] = 4; // plen
+    pkt[6..8].copy_from_slice(&1u16.to_be_bytes()); // oper = request
+    pkt[8..14].copy_from_slice(&our_mac());
+    pkt[14..18].copy_from_slice(&own_ip());
+    pkt[24..28].copy_from_slice(target_ip);
+    send_frame(&[0xFF; 6], 0x0806, &pkt)
 }
 
 /// ICMP echo-request на target_mac / target_ip.
 fn icmp_echo(target_mac: &[u8; 6], target_ip: &[u8; 4]) -> bool {
-    unsafe {
-        // ICMP: type=8, code=0, checksum, id, seq, payload 4 байта
-        let mut icmp = [0u8; 12];
-        icmp[0] = 8; // echo request
-        icmp[4..6].copy_from_slice(&ICMP_ID.to_be_bytes());
-        icmp[6..8].copy_from_slice(&ICMP_SEQ.to_be_bytes());
-        icmp[8..12].copy_from_slice(&[0x56, 0x49, 0x54, 0x41]); // "VITA"
-        let icmp_sum = checksum(&icmp).to_be_bytes();
-        icmp[2..4].copy_from_slice(&icmp_sum);
+    // ICMP: type=8, code=0, checksum, id, seq, payload 4 байта
+    let mut icmp = [0u8; 12];
+    icmp[0] = 8; // echo request
+    icmp[4..6].copy_from_slice(&ICMP_ID.to_be_bytes());
+    icmp[6..8].copy_from_slice(&ICMP_SEQ.to_be_bytes());
+    icmp[8..12].copy_from_slice(&[0x56, 0x49, 0x54, 0x41]); // "VITA"
+    let icmp_sum = checksum(&icmp).to_be_bytes();
+    icmp[2..4].copy_from_slice(&icmp_sum);
 
-        // IPv4: 45 00 len id 00 00 40 01 cksum src dst
-        let mut ip = [0u8; 20];
-        ip[0] = 0x45;
-        ip[2..4].copy_from_slice(&(20u16 + icmp.len() as u16).to_be_bytes());
-        ip[4..6].copy_from_slice(&0x0001u16.to_be_bytes()); // id
-        ip[8] = 64; // TTL
-        ip[9] = 1; // ICMP
-        ip[12..16].copy_from_slice(&own_ip());
-        ip[16..20].copy_from_slice(target_ip);
-        let ip_sum = checksum(&ip).to_be_bytes();
-        ip[10..12].copy_from_slice(&ip_sum);
+    // IPv4: 45 00 len id 00 00 40 01 cksum src dst
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(20u16 + icmp.len() as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&0x0001u16.to_be_bytes()); // id
+    ip[8] = 64; // TTL
+    ip[9] = 1; // ICMP
+    ip[12..16].copy_from_slice(&own_ip());
+    ip[16..20].copy_from_slice(target_ip);
+    let ip_sum = checksum(&ip).to_be_bytes();
+    ip[10..12].copy_from_slice(&ip_sum);
 
-        let mut payload = [0u8; 20 + 12];
-        payload[..20].copy_from_slice(&ip);
-        payload[20..].copy_from_slice(&icmp);
-        let len = build_eth(target_mac, 0x0800, &payload);
-        tx_send(len)
-    }
+    let mut payload = [0u8; 20 + 12];
+    payload[..20].copy_from_slice(&ip);
+    payload[20..].copy_from_slice(&icmp);
+    send_frame(target_mac, 0x0800, &payload)
 }
 
 /// Опрашивает кольцо RX, диспетчеризует новые кадры. Возвращает их число.
 fn rx_poll() -> u32 {
-    unsafe {
-        let mut count = 0;
-        loop {
+    let mut count = 0;
+    loop {
+        let next = crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| unsafe {
+            let st = NET_TX.get(g);
             // Позицию записи чипа перечитываем НА КАЖДОЙ итерации, а не один
             // раз: запись в CAPR вызывает в QEMU `qemu_flush_queued_packets()`,
             // и чип дописывает в кольцо прямо посреди нашего обхода. Со снятым
@@ -551,15 +633,15 @@ fn rx_poll() -> u32 {
             // прошлой «революции» кольца.
             // CBR (RxBufAddr) НЕ «off by 16» — это позиция записи чипа.
             let cbr = inw(REG_CBR) as usize;
-            let new = (cbr as isize - RX_CUR as isize).rem_euclid(RX_RING_SIZE as isize) as usize;
+            let new = (cbr as isize - st.rx_cur as isize).rem_euclid(RX_RING_SIZE as isize) as usize;
             if new == 0 {
-                break; // свежих пакетов больше нет
+                return None; // свежих пакетов больше нет
             }
             // Инвалидируем кэш кольца: данные писал эмулятор (DMA).
-            clflush_range(RX_RING.0.as_ptr() as usize, RX_RING_SIZE + 16);
+            clflush_range(st.rx_ring.0.as_ptr() as usize, RX_RING_SIZE + 16);
 
-            let off = RX_CUR;
-            let hdr = u32::from_le_bytes(RX_RING.0[off..off + 4].try_into().unwrap());
+            let off = st.rx_cur;
+            let hdr = u32::from_le_bytes(st.rx_ring.0[off..off + 4].try_into().unwrap());
             let size_field = ((hdr >> 16) & 0x3FFF) as usize;
             // Дескриптор без флага «готов», битая длина или кадр длиннее
             // оставшегося места — рассинхронизация с чипом. Раньше здесь был
@@ -572,13 +654,16 @@ fn rx_poll() -> u32 {
                 || !(4..=2048).contains(&size_field)
                 || size_field + 4 > new
             {
-                RX_CUR = cbr;
-                outw(REG_CAPR, (RX_CUR as u16).wrapping_sub(16));
-                break;
+                st.rx_cur = cbr;
+                outw(REG_CAPR, (st.rx_cur as u16).wrapping_sub(16));
+                return None;
             }
             let payload_len = size_field - 4; // минус CRC, который доливает чип
+            let mut frame = [0u8; 2048];
+            let mut len = 0usize;
             if off + 4 + payload_len <= RX_RING_SIZE {
-                handle_frame(&RX_RING.0[off + 4..off + 4 + payload_len]);
+                frame[..payload_len].copy_from_slice(&st.rx_ring.0[off + 4..off + 4 + payload_len]);
+                len = payload_len;
             } else {
                 // Кадр перенесён через конец кольца: чип записал голову в хвост
                 // кольца, а остаток — с нуля, но в дескрипторе указана полная
@@ -586,25 +671,43 @@ fn rx_poll() -> u32 {
                 // кадр из двух кусков, иначе в стек уйдёт мусор.
                 let head = RX_RING_SIZE - (off + 4);
                 let tail = payload_len - head;
-                if payload_len <= RX_FRAME.len() && tail <= RX_RING_SIZE {
-                    RX_FRAME[..head]
-                        .copy_from_slice(&RX_RING.0[off + 4..off + 4 + head]);
-                    RX_FRAME[head..payload_len].copy_from_slice(&RX_RING.0[..tail]);
-                    handle_frame(&RX_FRAME[..payload_len]);
+                if payload_len <= st.rx_frame.len() && tail <= RX_RING_SIZE {
+                    frame[..head].copy_from_slice(&st.rx_ring.0[off + 4..off + 4 + head]);
+                    frame[head..payload_len].copy_from_slice(&st.rx_ring.0[..tail]);
+                    len = payload_len;
                 }
             }
             // Чип выравнивает указатель записи по 4 и приводит по модулю кольца.
             // Занимает кадр 4 (заголовок) + size_field (данные с CRC).
-            RX_CUR = (off + 4 + size_field + 3) & !3;
-            RX_CUR %= RX_RING_SIZE;
+            st.rx_cur = (off + 4 + size_field + 3) & !3;
+            st.rx_cur %= RX_RING_SIZE;
             // CAPR «off by 16»: внутренний указатель чипа = RX_CUR.
-            outw(REG_CAPR, (RX_CUR as u16).wrapping_sub(16));
-            count += 1;
-            if count > 64 {
-                break;
-            }
+            outw(REG_CAPR, (st.rx_cur as u16).wrapping_sub(16));
+            Some((frame, len))
+        });
+        let Some((frame, len)) = next else {
+            break;
+        };
+        handle_frame(&frame[..len]);
+        count += 1;
+        if count > 64 {
+            break;
         }
-        count
+    }
+    count
+}
+
+/// Фоновая задача сетевого приёма: разбирает входящие пакеты, даже если
+/// приложение не вызывает сетевые сисколы (TCP ACK, ARP, DNS-ответы).
+/// shortcut: опрос раз в 2 тика; потолок — задержка ~2 мс и лишние
+/// пробуждения, следующий шаг — IRQ от rtl8139 + waitqueue сокетов.
+pub fn run() {
+    if !init() {
+        return;
+    }
+    loop {
+        rx_poll();
+        crate::scheduler::sleep_until(crate::scheduler::ticks() + 2);
     }
 }
 
@@ -632,7 +735,7 @@ fn handle_arp(pkt: &[u8]) {
             return; // не reply
         }
         // Отвечают именно на наш запрос: tha == наш MAC, tpa == наш IP.
-        if pkt[18..24] != MAC {
+        if pkt[18..24] != our_mac() {
             return;
         }
         if pkt[24..28] != own_ip() {
@@ -679,8 +782,10 @@ fn handle_ipv4(pkt: &[u8]) {
             if icmp[4..6] != ICMP_ID.to_be_bytes() {
                 return;
             }
-            GOT_ICMP = true;
-            ICMP_SRC.copy_from_slice(&pkt[12..16]);
+            crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+                ICMP_SRC.get(g).copy_from_slice(&pkt[12..16]);
+            });
+            GOT_ICMP.store(true, Ordering::Release);
         } else if pkt[9] == 6 {
             handle_tcp(pkt, ihl);
         } else if pkt[9] == 17 {
@@ -704,8 +809,11 @@ fn handle_udp(pkt: &[u8], ihl: usize) {
         }
         let data = &udp[8..ulen.min(udp.len())];
         let n = data.len().min(DNS_RX_CAP);
-        DNS_REPLY[..n].copy_from_slice(&data[..n]);
-        DNS_REPLY_LEN = n;
+        crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+            let dns = DNS.get(g);
+            dns.reply[..n].copy_from_slice(&data[..n]);
+            dns.len = n;
+        });
     }
 }
 
@@ -768,10 +876,7 @@ unsafe fn tcp_seg_for(s: &Socket, flags: u8, data_off: u8, seq: u32, ack: u32, b
     let mut frame = [0u8; 1420];
     frame[..20].copy_from_slice(&ip);
     frame[20..20 + tcp_len].copy_from_slice(&seg[..tcp_len]);
-    let len = build_eth(&s.dst_mac, 0x0800, &frame[..20 + tcp_len]);
-    let ok = tx_send(len);
-
-    ok
+    send_frame(&s.dst_mac, 0x0800, &frame[..20 + tcp_len])
 }
 
 /// Шлёт SYN с опцией MSS 1460 внутри TCP-заголовка (seq = socket.isn).
@@ -807,9 +912,10 @@ fn handle_tcp(pkt: &[u8], ihl: usize) {
 
         // Точный поиск: сегмент должен ссылаться на один из живых сокетов.
         let mut target: Option<SocketId> = None;
-        crate::sync::locked(|| {
+        crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+            let sockets = SOCKETS.get(g);
             for i in 0..MAX_SOCKETS {
-                if let Some(s) = SOCKETS[i].as_ref() {
+                if let Some(s) = sockets[i].as_ref() {
                     if s.dst_ip == src_ip && s.dst_port == src_port && s.src_port == dst_port
                         && s.state != SocketState::Free && s.state != SocketState::Error
                     {
@@ -911,9 +1017,10 @@ pub fn tcp_connect(ip: &[u8; 4], port: u16) -> i32 {
         // это «продолжение» того же вызова.
         let mut existing: Option<SocketId> = None;
         let mut to_free: Option<SocketId> = None;
-        crate::sync::locked(|| {
+        crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+            let sockets = SOCKETS.get(g);
             for i in 0..MAX_SOCKETS {
-                if let Some(s) = SOCKETS[i].as_ref() {
+                if let Some(s) = sockets[i].as_ref() {
                     if s.dst_ip != *ip || s.dst_port != port {
                         continue;
                     }
@@ -1080,24 +1187,30 @@ pub fn tcp_close(id: SocketId) -> i32 {
 /// Закрывает все сокеты, чьим владельцем является `pid`. Вызывается при
 /// reap'е задачи: сокет не должен «протекать» между сменой хозяина.
 pub fn close_sockets_of(pid: usize) {
-    crate::sync::locked(|| unsafe {
+    let mut dead: [Option<Socket>; MAX_SOCKETS] = core::array::from_fn(|_| None);
+    crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+        let sockets = SOCKETS.get(g);
         for i in 0..MAX_SOCKETS {
-            if let Some(s) = SOCKETS[i].as_ref() {
+            if let Some(s) = sockets[i].as_ref() {
                 if s.owner_pid == pid {
-                    SOCKETS[i] = None;
+                    dead[i] = sockets[i].take();
                 }
             }
         }
     });
+    drop(dead);
 }
 
 /// Полный сброс состояния сети: обрабатывает все сокеты как отключённые.
 pub fn tcp_reset() {
-    crate::sync::locked(|| unsafe {
+    let mut dead: [Option<Socket>; MAX_SOCKETS] = core::array::from_fn(|_| None);
+    crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+        let sockets = SOCKETS.get(g);
         for i in 0..MAX_SOCKETS {
-            SOCKETS[i] = None;
+            dead[i] = sockets[i].take();
         }
     });
+    drop(dead);
 }
 
 /// «a.b.c.d» -> 4 байта.
@@ -1160,9 +1273,7 @@ pub fn ping(writer: &mut crate::vga::Writer, addr: &str) {
     writer.write_string(&mac_msg);
 
     // Этап 2: ICMP echo-request и ожидание reply.
-    unsafe {
-        GOT_ICMP = false;
-    }
+    GOT_ICMP.store(false, Ordering::Release);
     if !icmp_echo(&dst_mac, &ip) {
         writer.write_string("ping: transmit failed\n");
         return;
@@ -1170,18 +1281,18 @@ pub fn ping(writer: &mut crate::vga::Writer, addr: &str) {
     let deadline = crate::scheduler::ticks() + 2 * crate::scheduler::TICKS_PER_SEC;
     while crate::scheduler::ticks() < deadline {
         rx_poll();
-        if unsafe { GOT_ICMP } {
+        if GOT_ICMP.load(Ordering::Acquire) {
             break;
         }
         crate::scheduler::sleep_until(crate::scheduler::ticks() + 1);
     }
-    if !unsafe { GOT_ICMP } {
+    if !GOT_ICMP.load(Ordering::Acquire) {
         writer.write_string("ping: no ICMP reply from ");
         writer.write_string(addr);
         writer.write_string("\n");
         return;
     }
-    let src = unsafe { ICMP_SRC };
+    let src = crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| *ICMP_SRC.get(g));
     // Тики переводим в миллисекунды: при TICKS_PER_SEC=1000 сырое число тиков
     // для пользователя ничего не значит.
     let dt_ms = crate::scheduler::ticks().saturating_sub(t0) * 1000
@@ -1213,12 +1324,26 @@ struct DnsAnswer {
     ttl: [u8; 4],
 }
 
-static mut DNS_REPLY: [u8; DNS_RX_CAP] = [0; DNS_RX_CAP];
-static mut DNS_REPLY_LEN: usize = 0;
-static mut DNS_QUERY_ID: u16 = 0x4D53; // "MS"
+struct DnsState {
+    reply: [u8; DNS_RX_CAP],
+    len: usize,
+    query_id: u16,
+}
+
+impl DnsState {
+    const fn new() -> DnsState {
+        DnsState {
+            reply: [0; DNS_RX_CAP],
+            len: 0,
+            query_id: 0x4D53, // "MS"
+        }
+    }
+}
+
+static DNS: Cell<DnsState, crate::sync::NetLock> = Cell::new(DnsState::new());
 
 /// UDP-датаграмма: Ethernet + IPv4 + UDP + полезная нагрузка.
-unsafe fn udp_send(
+fn udp_send(
     dst_mac: &[u8; 6],
     dst_ip: &[u8; 4],
     src_port: u16,
@@ -1253,8 +1378,7 @@ unsafe fn udp_send(
     let mut frame = [0u8; 1428];
     frame[..20].copy_from_slice(&ip);
     frame[20..20 + udp_len].copy_from_slice(&udp[..udp_len]);
-    let len = build_eth(dst_mac, 0x0800, &frame[..20 + udp_len]);
-    tx_send(len)
+    send_frame(dst_mac, 0x0800, &frame[..20 + udp_len])
 }
 
 /// Собирает DNS-запрос A для `name` (без точечной формы): header + QNAME +
@@ -1365,47 +1489,52 @@ pub fn dns_resolve(name: &str, out: &mut [[u8; 4]]) -> usize {
     let max_ans = crate::config::net_dns_max_answers().min(DNS_MAX_ANS);
 
     // Этап 1: ARP-развязка с DNS-сервером (берётся из общего кэша).
-    let dns_mac = match unsafe { arp_resolve(&dns_server, 200) } {
+    let dns_mac = match arp_resolve(&dns_server, 200) {
         Some(m) => m,
         None => return 0,
     };
-    unsafe {
-        // Этап 2: отправляем запрос и ждём ответа с нашим ID. UDP не имеет
-        // ретрасмитов — потерянная датаграмма молча ломала весь резолв, поэтому
-        // повторяем запрос с новым ID (старый ответ отфильтруется по ID).
-        for _ in 0..crate::config::net_dns_attempts() {
-            DNS_QUERY_ID = DNS_QUERY_ID.wrapping_add(1);
-            let q = dns_build_query(name, DNS_QUERY_ID);
-            if !udp_send(&dns_mac, &dns_server, DNS_SRC_PORT, DNS_PORT, &q) {
-                return 0;
-            }
-            DNS_REPLY_LEN = 0;
-            let deadline = crate::scheduler::ticks() + crate::config::net_dns_timeout();
-            while crate::scheduler::ticks() < deadline {
-                rx_poll();
-                if DNS_REPLY_LEN > 0 {
-                    break;
-                }
-                crate::scheduler::sleep_until(crate::scheduler::ticks() + 1);
-            }
-            if DNS_REPLY_LEN == 0 {
-                continue;
-            }
-            let n = dns_parse_answer(
-                &DNS_REPLY[..DNS_REPLY_LEN],
-                DNS_QUERY_ID,
-                &mut answers[..max_ans],
-            );
-            if n > 0 {
-                for i in 0..n.min(out.len()) {
-                    out[i] = answers[i].ip;
-                }
-                return n.min(out.len());
-            }
-            // Ответ пришёл, но A-записей нет (NXDOMAIN/прокси-пустышка):
-            // повтор не поможет.
+    // Этап 2: отправляем запрос и ждём ответа с нашим ID. UDP не имеет
+    // ретрасмитов — потерянная датаграмма молча ломала весь резолв, поэтому
+    // повторяем запрос с новым ID (старый ответ отфильтруется по ID).
+    for _ in 0..crate::config::net_dns_attempts() {
+        let id = crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+            let dns = DNS.get(g);
+            dns.query_id = dns.query_id.wrapping_add(1);
+            dns.query_id
+        });
+        let q = dns_build_query(name, id);
+        if !udp_send(&dns_mac, &dns_server, DNS_SRC_PORT, DNS_PORT, &q) {
             return 0;
         }
-        0
+        crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| DNS.get(g).len = 0);
+        let deadline = crate::scheduler::ticks() + crate::config::net_dns_timeout();
+        while crate::scheduler::ticks() < deadline {
+            rx_poll();
+            if crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| DNS.get(g).len > 0) {
+                break;
+            }
+            crate::scheduler::sleep_until(crate::scheduler::ticks() + 1);
+        }
+        let n = crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| {
+            let dns = DNS.get(g);
+            if dns.len == 0 {
+                return 0;
+            }
+            let n = dns_parse_answer(&dns.reply[..dns.len], id, &mut answers[..max_ans]);
+            n
+        });
+        if n > 0 {
+            for i in 0..n.min(out.len()) {
+                out[i] = answers[i].ip;
+            }
+            return n.min(out.len());
+        }
+        if crate::sync::locked_with_kind::<crate::sync::NetLock, _>(|g| DNS.get(g).len) == 0 {
+            continue;
+        }
+        // Ответ пришёл, но A-записей нет (NXDOMAIN/прокси-пустышка):
+        // повтор не поможет.
+        return 0;
     }
+    0
 }

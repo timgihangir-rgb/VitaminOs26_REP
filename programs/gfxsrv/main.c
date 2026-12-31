@@ -474,6 +474,25 @@ static const char *viewer_icon16[16] = {
     "................",
 };
 
+static const char *player_icon16[16] = {
+    "................",
+    "..llllllllllll..",
+    "..l##########d..",
+    "..l#bbbbbbbb#d..",
+    "..l#bggbbbbb#d..",
+    "..l#bggggbbb#d..",
+    "..l#bggggggb#d..",
+    "..l#bggggggg#d..",
+    "..l#bggggggb#d..",
+    "..l#bggggbbb#d..",
+    "..l#bggbbbbb#d..",
+    "..l#bbbbbbbb#d..",
+    "..l#bbbbbbbb#d..",
+    "..l##########d..",
+    "..dddddddddddd..",
+    "................",
+};
+
 static const char *opentester_icon16[16] = {
     "................",
     "..llllllllllll..",
@@ -603,6 +622,8 @@ static void draw_icon(unsigned int icon, int x, int y, int size) {
         pat = shortcuts_icon16;
     else if (icon == WIN_ICON_VIEWER)
         pat = viewer_icon16;
+    else if (icon == WIN_ICON_PLAYER)
+        pat = player_icon16;
     else if (icon == WIN_ICON_OPENTESTER)
         pat = opentester_icon16;
     else if (icon == WIN_ICON_OPENWITH)
@@ -755,6 +776,8 @@ static void draw_desktop_item(int idx, int selected) {
             icon = WIN_ICON_SHORTCUTS;
     } else if (it->kind == DESK_ITEM_IMAGE) {
         icon = WIN_ICON_VIEWER;
+    } else if (it->kind == DESK_ITEM_AUDIO) {
+        icon = WIN_ICON_PLAYER;
     } else {
         icon = 0;
     }

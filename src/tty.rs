@@ -705,7 +705,7 @@ fn ascii_to_scancode(c: u8) -> Option<(u8, bool)> {
     }
 }
 
-static mut TTYS: [Tty; MAX_TTYS] = [
+static TTYS: crate::sync::Cell<[Tty; MAX_TTYS], crate::sync::TtyLock> = crate::sync::Cell::new([
     Tty::empty(),
     Tty::empty(),
     Tty::empty(),
@@ -714,7 +714,7 @@ static mut TTYS: [Tty; MAX_TTYS] = [
     Tty::empty(),
     Tty::empty(),
     Tty::empty(),
-];
+]);
 
 /// Приглашение для перерисовки строки при навигации по истории. Ставится
 /// kernel-задачей шелла один раз при старте сессии.
@@ -734,9 +734,10 @@ fn sleep_one_tick() {
 
 /// Открывает TTY для `owner` и запускает kernel-задачу шелла с uid вызывающего.
 pub fn open(owner: usize, uid: u16) -> Option<u16> {
-    let id = crate::sync::locked(|| unsafe {
-        let slot = (0..MAX_TTYS).find(|&i| !TTYS[i].used)?;
-        let t = &mut TTYS[slot];
+    let id = crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let slot = (0..MAX_TTYS).find(|&i| !ttys[i].used)?;
+        let t = &mut ttys[slot];
         *t = Tty::empty();
         t.used = true;
         t.owner = owner;
@@ -747,14 +748,16 @@ pub fn open(owner: usize, uid: u16) -> Option<u16> {
 
     let session = crate::exec::launch_shell_task("sh", uid, Some(id), false, None);
     let Some(pid) = session else {
-        crate::sync::locked(|| unsafe {
-            TTYS[id as usize].reset();
+        crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+            ttys[id as usize].reset();
         });
         return None;
     };
 
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         t.session = pid;
         t.fg = pid;
     });
@@ -768,8 +771,9 @@ pub fn close(id: u16) -> bool {
     if !valid(id) {
         return false;
     }
-    let (owner, session, fg, was_used) = crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    let (owner, session, fg, was_used) = crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         let r = (t.owner, t.session, t.fg, t.used);
         t.reset();
         r
@@ -804,8 +808,9 @@ fn kill_descendants(session: usize, fg: usize) {
 /// Дополнительная страховка: если владелец (term) умер, закрываем TTY,
 /// чтобы не осталось сирот-сессий. Вызывается только вне critical section.
 fn owner_alive(id: u16) -> bool {
-    let owner = crate::sync::locked(|| unsafe {
-        TTYS[id as usize].owner
+    let owner = crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        ttys[id as usize].owner
     });
     owner == 0 || crate::scheduler::task_alive(owner)
 }
@@ -824,8 +829,9 @@ pub fn poll(id: u16) -> u32 {
         return 1 << 3;
     }
     crate::vgabridge::pump_for_tty(id);
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if !t.used {
             return 1 << 3;
         }
@@ -853,8 +859,9 @@ pub fn master_read(id: u16, dst: &mut [u8]) -> usize {
         return 0;
     }
     crate::vgabridge::pump_for_tty(id);
-    let n = crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    let n = crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if !t.used {
             return 0;
         }
@@ -884,8 +891,9 @@ pub fn master_write(id: u16, src: &[u8]) -> usize {
             break;
         }
         let b = src[done];
-        let (accepted, kill_pid) = crate::sync::locked(|| unsafe {
-            let t = &mut TTYS[id as usize];
+        let (accepted, kill_pid) = crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+            let t = &mut ttys[id as usize];
             if !t.used || t.hangup {
                 return (false, 0);
             }
@@ -1004,8 +1012,9 @@ pub fn slave_write(id: u16, src: &[u8]) -> Result<usize, i64> {
         if !ensure_owner(id) {
             return Err(-1);
         }
-        let written = crate::sync::locked(|| unsafe {
-            let t = &mut TTYS[id as usize];
+        let written = crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+            let t = &mut ttys[id as usize];
             if !t.used || t.hangup {
                 return -1isize;
             }
@@ -1040,8 +1049,9 @@ pub fn slave_read(id: u16, dst: &mut [u8], blocking: bool) -> Result<usize, i64>
             return Err(-1);
         }
         enum Step { Data(usize), Eof, NoData, Error }
-        let step = crate::sync::locked(|| unsafe {
-            let t = &mut TTYS[id as usize];
+        let step = crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+            let t = &mut ttys[id as usize];
             if !t.used {
                 return Step::Error;
             }
@@ -1086,8 +1096,9 @@ pub fn set_winsize(id: u16, cols: u16, rows: u16) -> bool {
     if !valid(id) {
         return false;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if !t.used {
             return false;
         }
@@ -1109,8 +1120,9 @@ pub fn get_cursor(id: u16) -> Option<(usize, usize)> {
     if !valid(id) {
         return None;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &ttys[id as usize];
         if t.used {
             Some((t.cur_row as usize, t.cur_col as usize))
         } else {
@@ -1123,8 +1135,9 @@ pub fn set_cursor(id: u16, row: usize, col: usize) -> bool {
     if !valid(id) {
         return false;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if !t.used {
             return false;
         }
@@ -1153,8 +1166,9 @@ pub fn cursor_offset(id: u16) -> usize {
     if !valid(id) {
         return 0;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &ttys[id as usize];
         if !t.used {
             return 0;
         }
@@ -1172,8 +1186,9 @@ pub fn queue_output_all(id: u16, bytes: &[u8]) -> bool {
     if !valid(id) {
         return false;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if !t.used || t.hangup {
             return true;
         }
@@ -1196,8 +1211,9 @@ pub fn kb_hit(id: u16) -> bool {
     if !valid(id) {
         return false;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if !t.used {
             return false;
         }
@@ -1211,8 +1227,9 @@ pub fn kb_read(id: u16) -> u8 {
     if !valid(id) {
         return 0;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if !t.used {
             return 0;
         }
@@ -1225,8 +1242,9 @@ pub fn get_winsize(id: u16) -> Option<(u16, u16)> {
     if !valid(id) {
         return None;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &ttys[id as usize];
         if t.used { Some((t.cols, t.rows)) } else { None }
     })
 }
@@ -1235,8 +1253,9 @@ pub fn get_flags(id: u16) -> Option<u32> {
     if !valid(id) {
         return None;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &ttys[id as usize];
         if t.used { Some(t.flags) } else { None }
     })
 }
@@ -1245,8 +1264,9 @@ pub fn set_flags(id: u16, flags: u32) -> bool {
     if !valid(id) {
         return false;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if !t.used {
             return false;
         }
@@ -1259,8 +1279,9 @@ pub fn owner_of(id: u16) -> Option<usize> {
     if !valid(id) {
         return None;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &ttys[id as usize];
         if t.used { Some(t.owner) } else { None }
     })
 }
@@ -1269,8 +1290,9 @@ pub fn set_fg(id: u16, pid: usize) {
     if !valid(id) {
         return;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if t.used {
             t.fg = pid;
         }
@@ -1288,8 +1310,9 @@ pub fn session_ended(id: u16) {
     if !valid(id) {
         return;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if t.used {
             t.hangup = true;
             t.fg = 0;
@@ -1301,8 +1324,9 @@ pub fn session_ended(id: u16) {
 pub fn on_task_exit(pid: usize) {
     crate::vgabridge::on_task_exit(pid);
     for id in 0..MAX_TTYS {
-        let (owner, session, fg, used) = crate::sync::locked(|| unsafe {
-            let t = &TTYS[id];
+        let (owner, session, fg, used) = crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+            let t = &ttys[id];
             (t.owner, t.session, t.fg, t.used)
         });
         if !used {
@@ -1311,16 +1335,18 @@ pub fn on_task_exit(pid: usize) {
         if pid == owner {
             close(id as u16);
         } else if pid == session {
-            crate::sync::locked(|| unsafe {
-                let t = &mut TTYS[id];
+            crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+                let t = &mut ttys[id];
                 if t.used && t.session == pid {
                     t.hangup = true;
                     t.fg = 0;
                 }
             });
         } else if pid == fg {
-            crate::sync::locked(|| unsafe {
-                let t = &mut TTYS[id];
+            crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+                let t = &mut ttys[id];
                 if t.used && t.fg == pid {
                     t.fg = t.session;
                 }
@@ -1334,8 +1360,9 @@ fn echo_bytes(id: u16, bytes: &[u8]) {
     if !valid(id) {
         return;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if t.used {
             t.push_out_bytes(bytes);
         }
@@ -1346,8 +1373,9 @@ fn take_intr(id: u16) -> bool {
     if !valid(id) {
         return false;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &mut TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &mut ttys[id as usize];
         if t.used && t.intr {
             t.intr = false;
             true
@@ -1419,8 +1447,9 @@ fn cursor_state(id: u16) -> Option<(usize, usize, bool)> {
     if !valid(id) {
         return None;
     }
-    crate::sync::locked(|| unsafe {
-        let t = &TTYS[id as usize];
+    crate::sync::locked_with_kind::<crate::sync::TtyLock, _>(|g| {
+        let ttys = TTYS.get(g);
+        let t = &ttys[id as usize];
         if t.used {
             Some((t.cur_row as usize, t.cur_col as usize, t.wrap_pending))
         } else {

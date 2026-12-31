@@ -44,15 +44,16 @@ struct Bridge {
     drop_requested: bool,
 }
 
-static mut BRIDGES: [Option<Bridge>; MAX_BRIDGES] = [
-    None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None,
-    None, None, None, None, None, None, None, None,
-];
+static BRIDGES: crate::sync::Cell<[Option<Bridge>; MAX_BRIDGES], crate::sync::BridgeLock> =
+    crate::sync::Cell::new([
+        None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None,
+    ]);
 
-unsafe fn bridges_mut() -> &'static mut [Option<Bridge>; MAX_BRIDGES] {
-    &mut *core::ptr::addr_of_mut!(BRIDGES)
+fn with_bridges<R>(f: impl FnOnce(&mut [Option<Bridge>; MAX_BRIDGES]) -> R) -> R {
+    crate::sync::locked_with_kind::<crate::sync::BridgeLock, _>(|g| f(BRIDGES.get(g)))
 }
 
 fn shadow_byte(frames: &[u64], off: usize) -> u8 {
@@ -362,30 +363,25 @@ impl Bridge {
 }
 
 fn try_lock(slot: usize) -> bool {
-    crate::sync::locked(|| unsafe {
-        let bs = bridges_mut();
-        match bs.get_mut(slot).and_then(|x| x.as_mut()) {
-            Some(b) if !b.busy => {
-                b.busy = true;
-                true
-            }
-            _ => false,
+    with_bridges(|bs| match bs.get_mut(slot).and_then(|x| x.as_mut()) {
+        Some(b) if !b.busy => {
+            b.busy = true;
+            true
         }
+        _ => false,
     })
 }
 
 fn unlock(slot: usize) {
-    crate::sync::locked(|| unsafe {
-        if let Some(b) = bridges_mut().get_mut(slot).and_then(|x| x.as_mut()) {
+    with_bridges(|bs| {
+        if let Some(b) = bs.get_mut(slot).and_then(|x| x.as_mut()) {
             b.busy = false;
         }
     });
 }
 
 fn take_slot(slot: usize) -> Option<Bridge> {
-    crate::sync::locked(|| unsafe {
-        bridges_mut().get_mut(slot).and_then(|x| x.take())
-    })
+    with_bridges(|bs| bs.get_mut(slot).and_then(|x| x.take()))
 }
 
 /// Выделяет личную тень и приватную страницу 0x7000 для задачи, готовит
@@ -407,16 +403,11 @@ pub fn prepare(
     if bytes > pages * 4096 {
         return None;
     }
-    let slot = unsafe {
-        let bs = bridges_mut();
-        (0..MAX_BRIDGES).find(|&i| bs[i].is_none())?
-    };
+    let slot = with_bridges(|bs| (0..MAX_BRIDGES).find(|&i| bs[i].is_none()))?;
     let mapping = paging::map_tty_buffers(space, pages)?;
-    unsafe {
-        // Тень и снимок остаются нулевыми: так запись пробелов с attr 0x07
-        // (clear_screen у top/help/installer) отличается от «ещё не писали»
-        // и реально очищает экран терминала.
-    }
+    // Тень и снимок остаются нулевыми: так запись пробелов с attr 0x07
+    // (clear_screen у top/help/installer) отличается от «ещё не писали»
+    // и реально очищает экран терминала.
     let snapshot = alloc::vec![0u8; bytes];
     let mut bridge = Some(Bridge {
         pid: usize::MAX,
@@ -444,22 +435,26 @@ pub fn prepare(
         frames_freed: false,
         drop_requested: false,
     });
-    unsafe {
-        let bs = bridges_mut();
+    let inserted = with_bridges(|bs| {
         if bs[slot].is_some() {
-            if let Some(mut b) = bridge.take() {
-                b.free_frames();
-            }
-            return None;
+            false
+        } else {
+            bs[slot] = bridge.take();
+            true
         }
-        bs[slot] = bridge.take();
+    });
+    if !inserted {
+        if let Some(mut b) = bridge.take() {
+            b.free_frames();
+        }
+        return None;
     }
     Some(slot)
 }
 
 pub fn bind(slot: usize, pid: usize) {
-    crate::sync::locked(|| unsafe {
-        if let Some(b) = bridges_mut().get_mut(slot).and_then(|x| x.as_mut()) {
+    with_bridges(|bs| {
+        if let Some(b) = bs.get_mut(slot).and_then(|x| x.as_mut()) {
             b.pid = pid;
         }
     });
@@ -472,8 +467,8 @@ pub fn discard(slot: usize) {
 }
 
 pub fn is_attached(pid: usize) -> bool {
-    crate::sync::locked(|| unsafe {
-        for slot in bridges_mut().iter() {
+    with_bridges(|bs| {
+        for slot in bs.iter() {
             if let Some(b) = slot.as_ref() {
                 if b.pid == pid && !b.exiting && !b.exit_pending {
                     return true;
@@ -486,22 +481,21 @@ pub fn is_attached(pid: usize) -> bool {
 
 /// Хук завершения/убийства задачи: запускает финальный проход по тени.
 pub fn on_task_exit(pid: usize) {
-    let slot = unsafe {
-        let bs = bridges_mut();
+    let slot = with_bridges(|bs| {
         (0..MAX_BRIDGES).find(|&i| {
             bs[i]
                 .as_ref()
                 .map_or(false, |b| b.pid == pid && !b.exiting && !b.exit_pending)
         })
-    };
+    });
     let Some(slot) = slot else { return };
 
     let (er, ec) = scheduler::exit_status_of(pid)
         .map_or((-1, 0), |(_code, row, col)| (row, col));
 
     if !try_lock(slot) {
-        crate::sync::locked(|| unsafe {
-            if let Some(b) = bridges_mut()[slot].as_mut() {
+        with_bridges(|bs| {
+            if let Some(b) = bs[slot].as_mut() {
                 if !b.exiting && !b.exit_pending {
                     b.exit_pending = true;
                     b.exit_row = er;
@@ -512,18 +506,19 @@ pub fn on_task_exit(pid: usize) {
         return;
     }
 
-    let mut remove = false;
-    unsafe {
-        let b = bridges_mut()[slot].as_mut().unwrap();
+    let remove = with_bridges(|bs| {
+        let b = bs[slot].as_mut().unwrap();
         if !b.exiting && !b.exit_pending {
             b.exiting = true;
             b.exit_row = er;
             b.exit_col = ec;
             b.final_done = false;
             b.cursor_sent = false;
-            remove = b.finalize();
+            b.finalize()
+        } else {
+            false
         }
-    }
+    });
     if remove {
         let taken = take_slot(slot);
         drop(taken);
@@ -539,25 +534,24 @@ pub fn pump_for_tty(tty: u16) {
         return;
     }
     for slot in 0..MAX_BRIDGES {
-        let matches = unsafe {
-            bridges_mut()[slot]
+        let matches = with_bridges(|bs| {
+            bs[slot]
                 .as_ref()
                 .map_or(false, |b| b.tty == tty)
-        };
+        });
         if !matches {
             continue;
         }
         if !try_lock(slot) {
             continue;
         }
-        let mut remove = false;
-        unsafe {
-            let b = bridges_mut()[slot].as_mut().unwrap();
+        let remove = with_bridges(|bs| {
+            let b = bs[slot].as_mut().unwrap();
             if b.drop_requested {
                 b.free_frames();
                 b.final_done = true;
                 b.cursor_sent = true;
-                remove = true;
+                true
             } else {
                 if b.exit_pending && !b.exiting {
                     b.exiting = true;
@@ -566,7 +560,7 @@ pub fn pump_for_tty(tty: u16) {
                     b.cursor_sent = false;
                 }
                 if b.exiting {
-                    remove = b.finalize();
+                    b.finalize()
                 } else {
                     let now = scheduler::ticks();
                     if now >= b.last_scan_tick.saturating_add(SCAN_INTERVAL_TICKS) {
@@ -579,11 +573,13 @@ pub fn pump_for_tty(tty: u16) {
                         b.free_frames();
                         b.final_done = true;
                         b.cursor_sent = true;
-                        remove = true;
+                        true
+                    } else {
+                        false
                     }
                 }
             }
-        }
+        });
         if remove {
             let taken = take_slot(slot);
             drop(taken);
@@ -594,8 +590,8 @@ pub fn pump_for_tty(tty: u16) {
 }
 
 fn has_pending_exit(tty: u16) -> bool {
-    crate::sync::locked(|| unsafe {
-        for slot in bridges_mut().iter() {
+    with_bridges(|bs| {
+        for slot in bs.iter() {
             if let Some(b) = slot.as_ref() {
                 if b.tty == tty && (b.exiting || b.exit_pending || b.drop_requested) {
                     return true;
@@ -632,11 +628,11 @@ pub fn wait_drain(tty: u16) {
 
 fn force_drop_tty(tty: u16) {
     for slot in 0..MAX_BRIDGES {
-        let matches = unsafe {
-            bridges_mut()[slot]
+        let matches = with_bridges(|bs| {
+            bs[slot]
                 .as_ref()
                 .map_or(false, |b| b.tty == tty)
-        };
+        });
         if !matches {
             continue;
         }
@@ -652,11 +648,11 @@ pub fn drop_tty(tty: u16) {
         return;
     }
     for slot in 0..MAX_BRIDGES {
-        let matches = unsafe {
-            bridges_mut()[slot]
+        let matches = with_bridges(|bs| {
+            bs[slot]
                 .as_ref()
                 .map_or(false, |b| b.tty == tty)
-        };
+        });
         if !matches {
             continue;
         }
@@ -666,8 +662,8 @@ pub fn drop_tty(tty: u16) {
                 b.free_frames();
             }
         } else {
-            crate::sync::locked(|| unsafe {
-                if let Some(b) = bridges_mut()[slot].as_mut() {
+            with_bridges(|bs| {
+                if let Some(b) = bs[slot].as_mut() {
                     b.drop_requested = true;
                 }
             });

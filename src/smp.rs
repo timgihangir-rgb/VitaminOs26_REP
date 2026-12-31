@@ -9,6 +9,7 @@
 //! поднимаются через INIT-SIPI-SIPI и трамплин в физической странице 0x6000.
 
 use core::arch::asm;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use x86_64::structures::tss::TaskStateSegment;
@@ -60,13 +61,18 @@ const PERCPU_SIZE: usize = core::mem::size_of::<PerCpu>();
 #[repr(C, align(16))]
 struct PerCpuStorage([u8; PERCPU_SIZE * MAX_CPUS]);
 
-static mut PERCPU_STORAGE: PerCpuStorage = PerCpuStorage([0; PERCPU_SIZE * MAX_CPUS]);
+/// Per-CPU блоки живут в фиксированном .bss и адресуются через GS base;
+/// каждый CPU трогает только свой блок, поэтому защита локом не нужна.
+struct PerCpuStorageCell(UnsafeCell<PerCpuStorage>);
+unsafe impl Sync for PerCpuStorageCell {}
+
+static PERCPU_STORAGE: PerCpuStorageCell =
+    PerCpuStorageCell(UnsafeCell::new(PerCpuStorage([0; PERCPU_SIZE * MAX_CPUS])));
 
 pub fn percpu_ptr(cpu: usize) -> *mut PerCpu {
     debug_assert!(cpu < MAX_CPUS);
     unsafe {
-        (core::ptr::addr_of_mut!(PERCPU_STORAGE) as *mut u8).add(cpu * PERCPU_SIZE)
-            as *mut PerCpu
+        (PERCPU_STORAGE.0.get() as *mut u8).add(cpu * PERCPU_SIZE) as *mut PerCpu
     }
 }
 
@@ -116,7 +122,7 @@ pub fn set_gs_base_cpu(cpu: usize) {
 /// нужен всем критическим секциям (owner CPU в SyncLock) и asm-входам.
 pub fn init_bsp() {
     unsafe {
-        let storage = core::ptr::addr_of_mut!(PERCPU_STORAGE) as *mut u8;
+        let storage = PERCPU_STORAGE.0.get() as *mut u8;
         for cpu in 0..MAX_CPUS {
             let pc = storage.add(cpu * PERCPU_SIZE) as *mut PerCpu;
             (*pc).cpu_id = cpu as u64;
@@ -223,7 +229,8 @@ pub fn cpu_stats(cpu: usize) -> (u64, u64) {
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
 static ONLINE_COUNT: AtomicUsize = AtomicUsize::new(1);
 static AP_ONLINE_BITS: AtomicU64 = AtomicU64::new(1);
-static mut CPU_APIC_IDS: [u32; MAX_CPUS] = [0; MAX_CPUS];
+static CPU_APIC_IDS: crate::sync::Cell<[u32; MAX_CPUS]> =
+    crate::sync::Cell::new([0; MAX_CPUS]);
 
 /// Включает Local APIC на BSP, калибрует и запускает LAPIC timer.
 /// Возвращает false, если APIC недоступен — тогда вызывающий оставляет PIT/PIC.
@@ -255,25 +262,25 @@ pub fn init_apic_bsp() -> bool {
     let mut acpi_ids = [0u32; MAX_CPUS];
     let n = crate::acpi::apic_ids(&mut acpi_ids);
     let mut count = 1usize;
-    unsafe {
-        CPU_APIC_IDS[0] = bsp_apic_id;
-        for &id in acpi_ids.iter().take(n) {
-            if id == bsp_apic_id {
-                continue;
-            }
-            let mut dup = false;
-            for j in 0..count {
-                if CPU_APIC_IDS[j] == id {
-                    dup = true;
-                    break;
-                }
-            }
-            if !dup && count < MAX_CPUS {
-                CPU_APIC_IDS[count] = id;
-                count += 1;
+    let mut ids = [0u32; MAX_CPUS];
+    ids[0] = bsp_apic_id;
+    for &id in acpi_ids.iter().take(n) {
+        if id == bsp_apic_id {
+            continue;
+        }
+        let mut dup = false;
+        for j in 0..count {
+            if ids[j] == id {
+                dup = true;
+                break;
             }
         }
+        if !dup && count < MAX_CPUS {
+            ids[count] = id;
+            count += 1;
+        }
     }
+    crate::sync::locked_with(|g| *CPU_APIC_IDS.get(g) = ids);
     CPU_COUNT.store(count, Ordering::Release);
     ONLINE_COUNT.store(1, Ordering::Release);
     AP_ONLINE_BITS.store(1, Ordering::Release);
@@ -386,7 +393,7 @@ pub fn start_aps() {
     let entry = ap_main as usize as u64;
     let vector = (TRAMP_PHYS >> 12) as u32;
     for cpu in 1..count {
-        let apic_id = unsafe { CPU_APIC_IDS[cpu] };
+        let apic_id = crate::sync::locked_with(|g| CPU_APIC_IDS.get(g)[cpu]);
         crate::scheduler::init_idle_context(cpu);
         let pc = percpu_ptr(cpu);
         let (stack_top, gs_base) = unsafe {

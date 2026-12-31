@@ -44,8 +44,10 @@ impl FdSnapshot {
     }
 }
 
-static mut FILES: [OpenFile; crate::scheduler::MAX_TASKS * MAX_FDS] =
-    [OpenFile::EMPTY; crate::scheduler::MAX_TASKS * MAX_FDS];
+static FILES: crate::sync::Cell<
+    [OpenFile; crate::scheduler::MAX_TASKS * MAX_FDS],
+    crate::sync::FdLock,
+> = crate::sync::Cell::new([OpenFile::EMPTY; crate::scheduler::MAX_TASKS * MAX_FDS]);
 
 fn slot_index(pid: usize, idx: usize) -> Option<usize> {
     if pid >= crate::scheduler::MAX_TASKS || idx >= MAX_FDS {
@@ -66,13 +68,14 @@ pub fn alloc(
     if path.is_empty() || path.len() >= PATH_MAX {
         return None;
     }
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::FdLock, _>(|g| {
+        let files = FILES.get(g);
         for idx in 0..MAX_FDS {
             let at = match slot_index(pid, idx) {
                 Some(a) => a,
                 None => return None,
             };
-            let f = &mut FILES[at];
+            let f = &mut files[at];
             if f.used {
                 continue;
             }
@@ -94,9 +97,10 @@ pub fn get(pid: usize, fd: usize) -> Option<FdSnapshot> {
         return None;
     }
     let idx = fd - FD_BASE;
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::FdLock, _>(|g| {
+        let files = FILES.get(g);
         let at = slot_index(pid, idx)?;
-        let f = &FILES[at];
+        let f = &files[at];
         if !f.used {
             return None;
         }
@@ -115,12 +119,13 @@ pub fn set_pos(pid: usize, fd: usize, offset: Option<u64>, size: Option<u64>) ->
         return false;
     }
     let idx = fd - FD_BASE;
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::FdLock, _>(|g| {
+        let files = FILES.get(g);
         let at = match slot_index(pid, idx) {
             Some(a) => a,
             None => return false,
         };
-        let f = &mut FILES[at];
+        let f = &mut files[at];
         if !f.used {
             return false;
         }
@@ -139,12 +144,13 @@ pub fn close(pid: usize, fd: usize) -> bool {
         return false;
     }
     let idx = fd - FD_BASE;
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::FdLock, _>(|g| {
+        let files = FILES.get(g);
         let at = match slot_index(pid, idx) {
             Some(a) => a,
             None => return false,
         };
-        let f = &mut FILES[at];
+        let f = &mut files[at];
         if !f.used {
             return false;
         }
@@ -155,13 +161,14 @@ pub fn close(pid: usize, fd: usize) -> bool {
 }
 
 pub fn clear(pid: usize) {
-    crate::sync::locked(|| unsafe {
+    crate::sync::locked_with_kind::<crate::sync::FdLock, _>(|g| {
+        let files = FILES.get(g);
         if pid >= crate::scheduler::MAX_TASKS {
             return;
         }
         for idx in 0..MAX_FDS {
             let at = pid * MAX_FDS + idx;
-            FILES[at] = OpenFile::EMPTY;
+            files[at] = OpenFile::EMPTY;
         }
     });
 }

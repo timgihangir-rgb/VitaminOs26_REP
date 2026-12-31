@@ -22,6 +22,7 @@
 #define DESK_ITEM_BINARY   4
 #define DESK_ITEM_OTHER    5
 #define DESK_ITEM_IMAGE    6
+#define DESK_ITEM_AUDIO    7
 
 struct desk_item {
     char name[60];       /* имя файла в папке Desktop */
@@ -91,6 +92,10 @@ static int desk_is_image_name(const char *name) {
            desk_ends_with_ci(name, ".png") ||
            desk_ends_with_ci(name, ".jpg") ||
            desk_ends_with_ci(name, ".jpeg");
+}
+
+static int desk_is_audio_name(const char *name) {
+    return desk_ends_with_ci(name, ".wav");
 }
 
 static int desktop_dir_for_user(char *out, int cap) {
@@ -394,6 +399,8 @@ static int desktop_scan(struct desk_item *items, int max, char *dir_out,
                 it->app_index = desktop_target_app(it->target);
             } else if (desk_is_image_name(it->name)) {
                 it->kind = DESK_ITEM_IMAGE;
+            } else if (desk_is_audio_name(it->name)) {
+                it->kind = DESK_ITEM_AUDIO;
             } else if (desktop_is_text_file(path)) {
                 it->kind = DESK_ITEM_TEXT;
             } else {

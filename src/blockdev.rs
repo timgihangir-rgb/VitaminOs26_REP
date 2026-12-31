@@ -16,6 +16,7 @@
 // AHCI-путь использует тот же внешний DISK_LOCK (его внутренний BUSY — лишь
 // страховка от прямого вызова драйвера). Ожидание ограничено по итерациям.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::instructions::interrupts;
 use x86_64::instructions::port::Port;
 
@@ -41,10 +42,12 @@ const ATA_CMD_IDENTIFY: u8 = 0xEC;
 
 /// Ёмкость активного диска, считанная через IDENTIFY (в 4-КиБ блоках);
 /// None - ещё не снята. Сбрасывается при смене устройства.
-static mut CAPACITY_BLOCKS: Option<u32> = None;
+static CAPACITY_BLOCKS: crate::sync::Cell<Option<u32>, crate::sync::BlockdevLock> =
+    crate::sync::Cell::new(None);
 
 /// Модель активного диска (IDENTIFY), кэш для sysinfo/fetch.
-static mut ACTIVE_MODEL: Option<alloc::string::String> = None;
+static ACTIVE_MODEL: crate::sync::Cell<Option<alloc::string::String>, crate::sync::BlockdevLock> =
+    crate::sync::Cell::new(None);
 
 /// Идентификатор блочного устройства. AHCI - номер порта контроллера,
 /// ATA PIO - 0 (primary master) или 1 (primary slave).
@@ -52,6 +55,8 @@ static mut ACTIVE_MODEL: Option<alloc::string::String> = None;
 pub enum DeviceId {
     Ahci(usize),
     AtaPio(u8),
+    Usb(u8),
+    Ram,
 }
 
 /// Описание устройства для установщика и команды `disks`.
@@ -71,6 +76,8 @@ impl DeviceInfo {
         match self.id {
             DeviceId::Ahci(p) => alloc::format!("ahci{}", p),
             DeviceId::AtaPio(d) => alloc::format!("ata{}", d),
+            DeviceId::Usb(i) => alloc::format!("usb{}", i),
+            DeviceId::Ram => alloc::string::String::from("live"),
         }
     }
 
@@ -94,28 +101,20 @@ pub struct BlockStats {
     pub errors: u64,
 }
 
-static mut STATS: BlockStats = BlockStats {
-    reads: 0,
-    writes: 0,
-    errors: 0,
-};
+static STAT_READS: AtomicU64 = AtomicU64::new(0);
+static STAT_WRITES: AtomicU64 = AtomicU64::new(0);
+static STAT_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 pub fn stats() -> BlockStats {
-    unsafe {
-        BlockStats {
-            reads: core::ptr::read_volatile(&STATS.reads),
-            writes: core::ptr::read_volatile(&STATS.writes),
-            errors: core::ptr::read_volatile(&STATS.errors),
-        }
+    BlockStats {
+        reads: STAT_READS.load(Ordering::Relaxed),
+        writes: STAT_WRITES.load(Ordering::Relaxed),
+        errors: STAT_ERRORS.load(Ordering::Relaxed),
     }
 }
 
 fn bump_errors() {
-    unsafe {
-        let p = &mut STATS.errors as *mut u64;
-        let v = core::ptr::read_volatile(p);
-        core::ptr::write_volatile(p, v.saturating_add(1));
-    }
+    STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
 }
 
 unsafe fn outb(port: u16, value: u8) {
@@ -183,19 +182,21 @@ unsafe fn reset_port() {
         let _ = inb(ATA_CONTROL);
     }
     // Не зовём wait_status: он при ошибке снова вызовет reset_port.
-    for _ in 0..50_000 {
+    let mut w = crate::halt::Wait::new(1000, 50_000);
+    while !w.expired() {
         let st = inb(ATA_STATUS);
         if st == 0 || st & 0x80 == 0 || st & 0x21 != 0 {
             break;
         }
-        core::hint::spin_loop();
+        w.step();
     }
 }
 
 /// Ждёт, пока в регистре статуса появится/исчезнет бит `mask`.
 /// Возвращает false при ошибке диска (ERR/DF) или по таймауту.
 unsafe fn wait_status(mask: u8, set: bool) -> bool {
-    for _ in 0..50_000_000 {
+    let mut w = crate::halt::Wait::new(5000, 50_000_000);
+    while !w.expired() {
         let st = inb(ATA_STATUS);
         if st & 0x01 != 0 || st & 0x20 != 0 {
             reset_port();
@@ -208,7 +209,7 @@ unsafe fn wait_status(mask: u8, set: bool) -> bool {
         if (st & mask != 0) == set {
             return true;
         }
-        core::hint::spin_loop();
+        w.step();
     }
     reset_port();
     false
@@ -242,20 +243,107 @@ fn probe_drive(drive: u8) -> bool {
 pub enum Backend {
     Ahci,
     AtaPio,
+    Usb,
+    Ram,
 }
 
-/// Наличие диска на ATA primary: [master, slave]. None - ещё не проверяли.
-static mut DISK_PRESENT: [Option<bool>; 2] = [None, None];
-static mut BACKEND: Backend = Backend::AtaPio;
-/// Выбранный ATA drive (0/1) для PIO-пути.
-static mut PIO_DRIVE: u8 = 0;
-/// Активное устройство, к которому обращены read/write_block.
-static mut ACTIVE: DeviceId = DeviceId::AtaPio(0);
+/// Виртуальный адрес и длина VITAFS-образа, переданного GRUB как live.img.
+static RAMDISK_BASE: AtomicU64 = AtomicU64::new(0);
+static RAMDISK_LEN: AtomicU64 = AtomicU64::new(0);
+
+fn ramdisk_bounds(sector: u64, count: u8) -> Option<usize> {
+    let len = RAMDISK_LEN.load(Ordering::Acquire);
+    let off = sector.checked_mul(SECTOR_SIZE as u64)?;
+    let bytes = count as u64 * SECTOR_SIZE as u64;
+    let end = off.checked_add(bytes)?;
+    if end > len {
+        return None;
+    }
+    Some(off as usize)
+}
+
+fn ram_read(sector: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
+    let off = ramdisk_bounds(sector, count).ok_or(())?;
+    if buf.len() < count as usize * SECTOR_SIZE {
+        return Err(());
+    }
+    let base = RAMDISK_BASE.load(Ordering::Acquire) as *const u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(base.add(off), buf.as_mut_ptr(), count as usize * SECTOR_SIZE);
+    }
+    Ok(())
+}
+
+fn ram_write(sector: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
+    let off = ramdisk_bounds(sector, count).ok_or(())?;
+    if buf.len() < count as usize * SECTOR_SIZE {
+        return Err(());
+    }
+    let base = RAMDISK_BASE.load(Ordering::Acquire) as *mut u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(off), count as usize * SECTOR_SIZE);
+    }
+    Ok(())
+}
+
+/// Отображает live-модуль GRUB в окно ядра и включает его как блочный диск.
+/// Вызывается до blockdev::init().
+pub fn init_ramdisk() {
+    let Some((start, end)) = crate::memory::live_module() else {
+        return;
+    };
+    let len = end - start;
+    let Some(va) = (unsafe { crate::paging::map_phys_cached(start, len) }) else {
+        crate::vga::serial_write_atomic("[live] cannot map module\n");
+        return;
+    };
+    RAMDISK_BASE.store(va, Ordering::Release);
+    RAMDISK_LEN.store(len, Ordering::Release);
+    crate::vga::serial_write_atomic("[live] module ");
+    crate::vga::serial_u64(len);
+    crate::vga::serial_write_atomic(" bytes at ");
+    crate::vga::serial_u64(va);
+    crate::vga::serial_putchar(b'\n');
+}
+
+struct DevState {
+    /// Наличие диска на ATA primary: [master, slave]. None - ещё не проверяли.
+    present: [Option<bool>; 2],
+    backend: Backend,
+    /// Выбранный ATA drive (0/1) для PIO-пути.
+    pio_drive: u8,
+    /// Активное устройство, к которому обращены read/write_block.
+    active: DeviceId,
+}
+
+static DEV_STATE: crate::sync::Cell<DevState, crate::sync::BlockdevLock> =
+    crate::sync::Cell::new(DevState {
+    present: [None, None],
+    backend: Backend::AtaPio,
+    pio_drive: 0,
+    active: DeviceId::AtaPio(0),
+});
+
+fn active_id() -> DeviceId {
+    crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| DEV_STATE.get(g).active)
+}
+
+fn backend_id() -> Backend {
+    crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| DEV_STATE.get(g).backend)
+}
+
+fn pio_drive() -> u8 {
+    crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| DEV_STATE.get(g).pio_drive)
+}
 
 /// Сериализует команды к диску. Реентерабельный: вложенные вызовы из одной
 /// задачи (present внутри read_block и т.п.) допустимы. Ждём с hlt, чтобы
 /// держатель лока (вытесненный таймером) успел завершить команду.
-static DISK_LOCK: TaskLock = TaskLock::new();
+/// shortcut: лок держится всю операцию (один запрос за раз, без очереди);
+/// потолок — head-of-line blocking на медленном диске; следующий шаг —
+/// очередь запросов + completion/waitqueue вместо синхронного фасада.
+static DISK_LOCK: TaskLock =
+    TaskLock::named(2, crate::scheduler::task_rank::DISK, "disk");
 
 /// Смещение ФС в блоках от начала диска. Установленная система держит
 /// VITAFS в разделе 1 (LBA 32768), а не с нулевого блока; весь слой
@@ -263,60 +351,51 @@ static DISK_LOCK: TaskLock = TaskLock::new();
 /// поэтому смещение применяется здесь, в единственном месте. Секторные
 /// read/write_sectors_pub остаются абсолютными - ими пользуется
 /// таблица разделов.
-static mut BLOCK_OFFSET: u64 = 0;
+static BLOCK_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 /// Задаёт смещение ФС в 4-КиБ блоках (0 - live-образ без MBR).
 pub fn set_block_offset(blocks: u64) {
-    unsafe { BLOCK_OFFSET = blocks };
+    BLOCK_OFFSET.store(blocks, Ordering::Release);
 }
 
 /// Текущее смещение ФС в блоках.
 pub fn block_offset() -> u64 {
-    unsafe { BLOCK_OFFSET }
+    BLOCK_OFFSET.load(Ordering::Acquire)
 }
 
 /// Ищет AHCI/SATA-контроллер и поднимает порт. Возвращает выбранный бэкенд.
 /// Вызывается один раз при загрузке до первого обращения к ФС.
 pub fn init() -> Backend {
     let _dl = DISK_LOCK.acquire();
-    let backend = if crate::ahci::init() {
-        Backend::Ahci
+    let has_ram = RAMDISK_LEN.load(Ordering::Acquire) > 0;
+    let ahci_ok = crate::ahci::init();
+    let usb_ok = crate::ehci::init();
+    let master = probe_drive(0);
+    let slave = probe_drive(1);
+    let (backend, active, pio) = if has_ram {
+        (Backend::Ram, DeviceId::Ram, 0)
+    } else if ahci_ok {
+        let port = crate::ahci::disks().into_iter().next().map(|(p, _)| p).unwrap_or(0);
+        (Backend::Ahci, DeviceId::Ahci(port), 0)
+    } else if usb_ok {
+        (Backend::Usb, DeviceId::Usb(0), 0)
     } else {
-        Backend::AtaPio
+        let d = if master { 0 } else { 1 };
+        (Backend::AtaPio, DeviceId::AtaPio(d), d)
     };
-    unsafe {
-        BACKEND = backend;
-        match backend {
-            Backend::Ahci => {
-                // ahci::init() уже выбрал первый порт с диском; запоминаем его.
-                if let Some((port, _)) = crate::ahci::disks().into_iter().next() {
-                    ACTIVE = DeviceId::Ahci(port);
-                }
-            }
-            Backend::AtaPio => {
-                // Оба диска primary проверяем сразу: у AHCI такой пробы нет.
-                let master = probe_drive(0);
-                DISK_PRESENT[0] = Some(master);
-                let slave = probe_drive(1);
-                DISK_PRESENT[1] = Some(slave);
-                ACTIVE = if master {
-                    DeviceId::AtaPio(0)
-                } else {
-                    DeviceId::AtaPio(1)
-                };
-                PIO_DRIVE = match ACTIVE {
-                    DeviceId::AtaPio(d) => d,
-                    _ => 0,
-                };
-            }
-        }
-    }
+    crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| {
+        let st = DEV_STATE.get(g);
+        st.present = [Some(master), Some(slave)];
+        st.backend = backend;
+        st.pio_drive = pio;
+        st.active = active;
+    });
     backend
 }
 
 /// Активное устройство.
 pub fn active() -> DeviceId {
-    unsafe { ACTIVE }
+    active_id()
 }
 
 /// Имя устройства по идентификатору ("ahci0" / "ata0").
@@ -324,6 +403,8 @@ pub fn device_name(id: DeviceId) -> alloc::string::String {
     match id {
         DeviceId::Ahci(port) => alloc::format!("ahci{}", port),
         DeviceId::AtaPio(drive) => alloc::format!("ata{}", drive),
+        DeviceId::Usb(i) => alloc::format!("usb{}", i),
+        DeviceId::Ram => alloc::string::String::from("live"),
     }
 }
 
@@ -338,99 +419,145 @@ pub fn active_name() -> alloc::string::String {
 /// отдаётся кэш — иначе каждая ring3-программа платила бы за запрос к диску.
 pub fn active_model() -> alloc::string::String {
     let _dl = DISK_LOCK.acquire();
-    unsafe {
-        if let Some(ref m) = ACTIVE_MODEL {
-            return m.clone();
-        }
-        let m = match (BACKEND, ACTIVE) {
-            (Backend::Ahci, _) => crate::ahci::model(),
-            (Backend::AtaPio, DeviceId::AtaPio(drive)) => match ata_identify(drive) {
-                Some((_sectors, model, _serial)) => model,
-                None => alloc::string::String::new(),
-            },
-            _ => alloc::string::String::new(),
-        };
-        ACTIVE_MODEL = Some(m.clone());
-        m
+    // Клон/сброс String не делаем под IRQ-локом: внутри него аллокация
+    // из кучи запрещена.
+    let cached = crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| ACTIVE_MODEL.get(g).take());
+    if let Some(m) = cached {
+        let copy = m.clone();
+        crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| *ACTIVE_MODEL.get(g) = Some(m));
+        return copy;
     }
+    let m = match active_id() {
+        DeviceId::Ahci(_) => crate::ahci::model(),
+        DeviceId::AtaPio(drive) => match ata_identify(drive) {
+            Some((_sectors, model, _serial)) => model,
+            None => alloc::string::String::new(),
+        },
+        DeviceId::Usb(_) => crate::ehci::model(),
+        DeviceId::Ram => alloc::string::String::from("VitaminOS26 live CD"),
+    };
+    let copy = m.clone();
+    crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| *ACTIVE_MODEL.get(g) = Some(m));
+    copy
 }
 
 /// Переключает активное устройство. false - такого диска нет. Сбрасывает
 /// кэш ёмкости и смещение ФС: вызывающий обязан сам сбросить bcache/inode-кэш.
 pub fn select(id: DeviceId) -> bool {
     let _dl = DISK_LOCK.acquire();
-    unsafe {
-        match id {
-            DeviceId::Ahci(port) => {
-                if BACKEND != Backend::Ahci || !crate::ahci::select(port) {
-                    return false;
-                }
+    let mut pio = pio_drive();
+    let mut backend = backend_id();
+    match id {
+        DeviceId::Ahci(port) => {
+            if !crate::ahci::select(port) {
+                return false;
             }
-            DeviceId::AtaPio(drive) => {
-                if BACKEND != Backend::AtaPio || !probe_drive(drive) {
-                    return false;
-                }
-                PIO_DRIVE = drive & 1;
-            }
+            backend = Backend::Ahci;
         }
-        ACTIVE = id;
-        CAPACITY_BLOCKS = None;
-        ACTIVE_MODEL = None;
-        BLOCK_OFFSET = 0;
-        true
+        DeviceId::AtaPio(drive) => {
+            if !probe_drive(drive) {
+                return false;
+            }
+            pio = drive & 1;
+            backend = Backend::AtaPio;
+        }
+        DeviceId::Usb(i) => {
+            if i != 0 || !crate::ehci::present() {
+                return false;
+            }
+            backend = Backend::Usb;
+        }
+        DeviceId::Ram => {
+            if RAMDISK_LEN.load(Ordering::Acquire) == 0 {
+                return false;
+            }
+            backend = Backend::Ram;
+        }
     }
+    let old_model = crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| {
+        let st = DEV_STATE.get(g);
+        st.backend = backend;
+        st.pio_drive = pio;
+        st.active = id;
+        *CAPACITY_BLOCKS.get(g) = None;
+        ACTIVE_MODEL.get(g).take()
+    });
+    drop(old_model);
+    BLOCK_OFFSET.store(0, Ordering::Release);
+    true
 }
 
 /// Перечисляет диски текущего бэкенда для установщика.
 pub fn scan() -> alloc::vec::Vec<DeviceInfo> {
     let _dl = DISK_LOCK.acquire();
     let mut out = alloc::vec::Vec::new();
-    unsafe {
-        match BACKEND {
-            Backend::Ahci => {
-                for (port, sectors) in crate::ahci::disks() {
-                    let _ = crate::ahci::select(port);
-                    out.push(DeviceInfo {
-                        id: DeviceId::Ahci(port),
-                        sectors,
-                        blocks: (sectors / SECTORS_PER_BLOCK as u64) as u32,
-                        model: crate::ahci::model(),
-                        serial: crate::ahci::serial(),
+    let len = RAMDISK_LEN.load(Ordering::Acquire);
+    if len > 0 {
+        out.push(DeviceInfo {
+            id: DeviceId::Ram,
+            sectors: len / SECTOR_SIZE as u64,
+            blocks: (len / BLOCK_SIZE as u64) as u32,
+            model: alloc::string::String::from("VitaminOS26 live CD"),
+            serial: alloc::string::String::new(),
+        });
+    }
+    let ahci_disks = crate::ahci::disks();
+    for (port, sectors) in ahci_disks.iter() {
+        let _ = crate::ahci::select(*port);
+        out.push(DeviceInfo {
+            id: DeviceId::Ahci(*port),
+            sectors: *sectors,
+            blocks: (*sectors / SECTORS_PER_BLOCK as u64) as u32,
+            model: crate::ahci::model(),
+            serial: crate::ahci::serial(),
+        });
+    }
+    if ahci_disks.is_empty() {
+        for drive in 0..2u8 {
+            let present = crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| DEV_STATE.get(g).present[drive as usize]);
+            let present = match present {
+                Some(p) => p,
+                None => {
+                    let p = probe_drive(drive);
+                    crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| {
+                        DEV_STATE.get(g).present[drive as usize] = Some(p)
                     });
+                    p
                 }
+            };
+            if !present {
+                continue;
             }
-            Backend::AtaPio => {
-                for drive in 0..2u8 {
-                    let present = match DISK_PRESENT[drive as usize] {
-                        Some(p) => p,
-                        None => {
-                            let p = probe_drive(drive);
-                            DISK_PRESENT[drive as usize] = Some(p);
-                            p
-                        }
-                    };
-                    if !present {
-                        continue;
-                    }
-                    if let Some((sectors, model, serial)) = ata_identify(drive) {
-                        out.push(DeviceInfo {
-                            id: DeviceId::AtaPio(drive),
-                            sectors: sectors as u64,
-                            blocks: sectors / SECTORS_PER_BLOCK,
-                            model,
-                            serial,
-                        });
-                    }
-                }
+            if let Some((sectors, model, serial)) = ata_identify(drive) {
+                out.push(DeviceInfo {
+                    id: DeviceId::AtaPio(drive),
+                    sectors: sectors as u64,
+                    blocks: sectors / SECTORS_PER_BLOCK,
+                    model,
+                    serial,
+                });
             }
         }
+    }
+    if crate::ehci::present() {
+        let sectors = crate::ehci::capacity_sectors();
+        out.push(DeviceInfo {
+            id: DeviceId::Usb(0),
+            sectors,
+            blocks: (sectors / SECTORS_PER_BLOCK as u64) as u32,
+            model: crate::ehci::model(),
+            serial: crate::ehci::serial(),
+        });
+    }
+    if let DeviceId::Ahci(port) = active_id() {
+        let _ = crate::ahci::select(port);
     }
     out
 }
 
 /// Активный бэкенд.
 pub fn backend() -> Backend {
-    unsafe { BACKEND }
+    backend_id()
 }
 
 /// Короткое имя бэкенда для диагностики.
@@ -438,32 +565,35 @@ pub fn backend_name() -> &'static str {
     match backend() {
         Backend::Ahci => "ahci",
         Backend::AtaPio => "ata-pio",
+        Backend::Usb => "usb-msc",
+        Backend::Ram => "live-ramdisk",
     }
 }
 
 pub fn present() -> bool {
     let _dl = DISK_LOCK.acquire();
-    unsafe {
-        match ACTIVE {
-            DeviceId::Ahci(_) => {
-                if BACKEND == Backend::Ahci {
-                    crate::ahci::present()
-                } else {
-                    false
-                }
+    match active_id() {
+        DeviceId::Ahci(_) => {
+            if backend_id() == Backend::Ahci {
+                crate::ahci::present()
+            } else {
+                false
             }
-            DeviceId::AtaPio(drive) => {
-                let i = (drive & 1) as usize;
-                match DISK_PRESENT[i] {
-                    Some(p) => p,
-                    None => {
-                        let p = probe_drive(drive);
-                        DISK_PRESENT[i] = Some(p);
-                        p
-                    }
+        }
+        DeviceId::AtaPio(drive) => {
+            let i = (drive & 1) as usize;
+            let saved = crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| DEV_STATE.get(g).present[i]);
+            match saved {
+                Some(p) => p,
+                None => {
+                    let p = probe_drive(drive);
+                    crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| DEV_STATE.get(g).present[i] = Some(p));
+                    p
                 }
             }
         }
+        DeviceId::Usb(i) => i == 0 && crate::ehci::present(),
+        DeviceId::Ram => RAMDISK_LEN.load(Ordering::Acquire) > 0,
     }
 }
 
@@ -519,20 +649,20 @@ fn ata_identify_sectors(drive: u8) -> Option<u32> {
 /// вызова. Используется для вывода геометрии ФС из реального размера диска.
 pub fn capacity_blocks() -> Option<u32> {
     let _dl = DISK_LOCK.acquire();
-    unsafe {
-        if let Some(c) = CAPACITY_BLOCKS {
-            return Some(c);
-        }
-        let blocks = match ACTIVE {
-            DeviceId::Ahci(_) => crate::ahci::capacity_sectors()? / SECTORS_PER_BLOCK as u64,
-            DeviceId::AtaPio(drive) => (ata_identify_sectors(drive)? / SECTORS_PER_BLOCK) as u64,
-        };
-        // Наружу отдаём u32: столько 4-КиБ блоков всё равно не адресуемо
-        // указателями в текущих потребителях.
-        let blocks = core::cmp::min(blocks, u32::MAX as u64) as u32;
-        CAPACITY_BLOCKS = Some(blocks);
-        Some(blocks)
+    if let Some(c) = crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| *CAPACITY_BLOCKS.get(g)) {
+        return Some(c);
     }
+    let blocks = match active_id() {
+        DeviceId::Ahci(_) => crate::ahci::capacity_sectors()? / SECTORS_PER_BLOCK as u64,
+        DeviceId::AtaPio(drive) => (ata_identify_sectors(drive)? / SECTORS_PER_BLOCK) as u64,
+        DeviceId::Usb(_) => crate::ehci::capacity_sectors() / SECTORS_PER_BLOCK as u64,
+        DeviceId::Ram => RAMDISK_LEN.load(Ordering::Acquire) / BLOCK_SIZE as u64,
+    };
+    // Наружу отдаём u32: столько 4-КиБ блоков всё равно не адресуемо
+    // указателями в текущих потребителях.
+    let blocks = core::cmp::min(blocks, u32::MAX as u64) as u32;
+    crate::sync::locked_with_kind::<crate::sync::BlockdevLock, _>(|g| *CAPACITY_BLOCKS.get(g) = Some(blocks));
+    Some(blocks)
 }
 
 /// Читает `count` секторов начиная с LBA в buf.
@@ -595,16 +725,18 @@ unsafe fn select_drive(lba: u32) {
     // LBA-режим: бит 4 выбирает master (0) / slave (1).
     outb(
         ATA_DRIVE,
-        0xE0 | ((PIO_DRIVE & 1) << 4) | ((lba >> 24) & 0x0F) as u8,
+        0xE0 | ((pio_drive() & 1) << 4) | ((lba >> 24) & 0x0F) as u8,
     );
 }
 
 /// Верхняя граница сектора для выбранного бэкенда. У AHCI адресация LBA48,
 /// у PIO - только 28 бит.
 fn last_sector() -> u64 {
-    match backend() {
-        Backend::Ahci => u64::MAX,
-        Backend::AtaPio => u32::MAX as u64,
+    match active_id() {
+        DeviceId::Ahci(_) => u64::MAX,
+        DeviceId::AtaPio(_) => u32::MAX as u64,
+        DeviceId::Usb(_) => crate::ehci::capacity_sectors(),
+        DeviceId::Ram => RAMDISK_LEN.load(Ordering::Acquire) / SECTOR_SIZE as u64,
     }
 }
 
@@ -622,9 +754,11 @@ fn dispatch_read(sector: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
     if sector > last_sector() {
         return Err(());
     }
-    match backend() {
-        Backend::Ahci => crate::ahci::read_sectors(sector, count as u16, buf),
-        Backend::AtaPio => unsafe { read_sectors_raw(sector as u32, count, buf) },
+    match active_id() {
+        DeviceId::Ahci(_) => crate::ahci::read_sectors(sector, count as u16, buf),
+        DeviceId::AtaPio(_) => unsafe { read_sectors_raw(sector as u32, count, buf) },
+        DeviceId::Usb(_) => crate::ehci::read_sectors(sector, count, buf),
+        DeviceId::Ram => ram_read(sector, count, buf),
     }
 }
 
@@ -633,9 +767,11 @@ fn dispatch_write(sector: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
     if sector > last_sector() {
         return Err(());
     }
-    match backend() {
-        Backend::Ahci => crate::ahci::write_sectors(sector, count as u16, buf),
-        Backend::AtaPio => unsafe { write_sectors_raw(sector as u32, count, buf) },
+    match active_id() {
+        DeviceId::Ahci(_) => crate::ahci::write_sectors(sector, count as u16, buf),
+        DeviceId::AtaPio(_) => unsafe { write_sectors_raw(sector as u32, count, buf) },
+        DeviceId::Usb(_) => crate::ehci::write_sectors(sector, count, buf),
+        DeviceId::Ram => ram_write(sector, count, buf),
     }
 }
 
@@ -658,11 +794,7 @@ pub fn read_block(block_no: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), ()> {
         SECTORS_PER_BLOCK as u8,
         buf,
     );
-    unsafe {
-        let p = &mut STATS.reads as *mut u64;
-        let v = core::ptr::read_volatile(p);
-        core::ptr::write_volatile(p, v.saturating_add(1));
-    }
+    STAT_READS.fetch_add(1, Ordering::Relaxed);
     if ok.is_err() {
         bump_errors();
     }
@@ -677,11 +809,7 @@ pub fn read_sectors_pub(lba: u32, count: u8, buf: &mut [u8]) -> Result<(), ()> {
         return Err(());
     }
     let ok = dispatch_read(lba as u64, count, buf);
-    unsafe {
-        let p = &mut STATS.reads as *mut u64;
-        let v = core::ptr::read_volatile(p);
-        core::ptr::write_volatile(p, v.saturating_add(1));
-    }
+    STAT_READS.fetch_add(1, Ordering::Relaxed);
     if ok.is_err() {
         bump_errors();
     }
@@ -696,11 +824,7 @@ pub fn write_sectors_pub(lba: u32, count: u8, buf: &[u8]) -> Result<(), ()> {
         return Err(());
     }
     let ok = dispatch_write(lba as u64, count, buf);
-    unsafe {
-        let p = &mut STATS.writes as *mut u64;
-        let v = core::ptr::read_volatile(p);
-        core::ptr::write_volatile(p, v.saturating_add(1));
-    }
+    STAT_WRITES.fetch_add(1, Ordering::Relaxed);
     if ok.is_err() {
         bump_errors();
     }
@@ -726,11 +850,7 @@ pub fn write_block(block_no: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), ()> {
         SECTORS_PER_BLOCK as u8,
         buf,
     );
-    unsafe {
-        let p = &mut STATS.writes as *mut u64;
-        let v = core::ptr::read_volatile(p);
-        core::ptr::write_volatile(p, v.saturating_add(1));
-    }
+    STAT_WRITES.fetch_add(1, Ordering::Relaxed);
     if ok.is_err() {
         bump_errors();
     }
@@ -744,8 +864,8 @@ pub fn reset_controller() {
     interrupts::without_interrupts(|| unsafe {
         outb(ATA_CONTROL, 0x04); // SRST
         outb(ATA_CONTROL, 0x00);
-        wait_idle();
     });
+    unsafe { wait_idle(); }
 }
 
 /// Сбрасывает внутренний кэш диска. Вызывается в точках долговечности
@@ -754,18 +874,20 @@ pub fn reset_controller() {
 /// десятки синхронных сбросов и надолго держала VFS_LOCK.
 pub fn flush_disk() -> bool {
     let _dl = DISK_LOCK.acquire();
-    match backend() {
-        Backend::Ahci => crate::ahci::flush_disk().is_ok(),
-        Backend::AtaPio => {
+    match active_id() {
+        DeviceId::Ahci(_) => crate::ahci::flush_disk().is_ok(),
+        DeviceId::Usb(_) => crate::ehci::flush(),
+        DeviceId::AtaPio(_) => {
             if !present() {
                 return false;
             }
             interrupts::without_interrupts(|| unsafe {
-                outb(ATA_DRIVE, 0xE0 | ((PIO_DRIVE & 1) << 4));
+                outb(ATA_DRIVE, 0xE0 | ((pio_drive() & 1) << 4));
                 outb(ATA_CMD, ATA_CMD_CACHE_FLUSH);
             });
             unsafe { wait_idle() }
         }
+        DeviceId::Ram => true,
     }
 }
 
@@ -777,14 +899,17 @@ pub fn force_release(pid: usize) {
     if DISK_LOCK.holder() != Some(pid) {
         return;
     }
-    unsafe { DISK_LOCK.force_unlock(); }
-    // Сброс контроллера должен идти под тем же DISK_LOCK, иначе другая CPU
-    // успеет начать новую PIO-команду посреди recovery.
-    let _dl = DISK_LOCK.acquire();
+    // Атомарно перехватываем лок у остановленной задачи: до drop guard'а
+    // никто посторонний не войдёт в критическую секцию, поэтому recovery
+    // идёт под тем же DISK_LOCK, который затем чист.
+    let Some(_dl) = (unsafe { DISK_LOCK.take_over_quiesced(pid) }) else {
+        return;
+    };
     interrupts::without_interrupts(|| unsafe {
-        match BACKEND {
-            Backend::AtaPio => reset_port(),
-            Backend::Ahci => crate::ahci::recover_active(),
+        match active_id() {
+            DeviceId::AtaPio(_) => reset_port(),
+            DeviceId::Ahci(_) => crate::ahci::recover_active(),
+            DeviceId::Usb(_) | DeviceId::Ram => {}
         }
     });
     crate::vga::serial_write_atomic("[blk] in-flight command aborted after owner stop\n");

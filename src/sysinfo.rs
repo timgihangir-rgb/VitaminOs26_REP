@@ -7,13 +7,13 @@ static TOTAL_KB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::
 
 /// Последний заполненный снимок SysInfo. Хранится в ядре и копируется
 /// пользователю syscall-ом SYS_PLATFORM; фиксированного адреса 0x5000 больше нет.
-static mut SYSTEM_INFO: Option<SysInfo> = None;
+static SYSTEM_INFO: crate::sync::Cell<Option<SysInfo>> = crate::sync::Cell::new(None);
 /// Параметры памяти из Multiboot — нужны для обновления снимка перед запуском
 /// любой программы (в том числе через SYS_EXEC).
-static mut BOOT_MEM: Option<MemInfo> = None;
+static BOOT_MEM: crate::sync::Cell<Option<MemInfo>> = crate::sync::Cell::new(None);
 
 pub fn set_boot_mem(mem: MemInfo) {
-    unsafe { BOOT_MEM = Some(mem); }
+    crate::sync::locked_with(|g| *BOOT_MEM.get(g) = Some(mem));
 }
 
 pub fn set_total_kb(bytes: u64) {
@@ -204,13 +204,13 @@ impl SysInfo {
 
     pub fn write_to_memory(cpu: &CpuInfo, mem: MemInfo) {
         let info = Self::fill(cpu, mem);
-        unsafe { SYSTEM_INFO = Some(info); }
+        crate::sync::locked_with(|g| *SYSTEM_INFO.get(g) = Some(info));
     }
 }
 
 /// Пересобирает снимок SysInfo перед запуском очередной программы.
 pub fn refresh() {
-    let mem = unsafe { BOOT_MEM }.unwrap_or(MemInfo {
+    let mem = crate::sync::locked_with(|g| *BOOT_MEM.get(g)).unwrap_or(MemInfo {
         total_usable: total_kb() as u64 * 1024,
         usable_regions: 0,
     });
@@ -224,7 +224,7 @@ pub fn info_size() -> usize {
 
 /// Копирует сериализованный SysInfo в буфер ядра; None — снимка ещё нет.
 pub fn copy_snapshot(out: &mut [u8]) -> Option<usize> {
-    let info = unsafe { SYSTEM_INFO }?;
+    let info = crate::sync::locked_with(|g| *SYSTEM_INFO.get(g))?;
     let size = core::mem::size_of::<SysInfo>();
     if out.len() < size {
         return None;

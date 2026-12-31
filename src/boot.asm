@@ -3,9 +3,9 @@
 ;
 ; The kernel is linked at the high-half VMA (0xFFFF800000000000 + phys) but
 ; loaded at physical ~4 MiB by GRUB. This trampoline stays identity-mapped at
-; 2 MiB, builds the page tables (identity 4 MiB + high-half window of the
-; first 1 GiB of physical memory), switches to long mode and jumps into the
-; high-half kernel via an absolute indirect call.
+; 2 MiB, builds the page tables (first 1 GiB of physical memory mapped both
+; identity and in the high-half window with plain 2 MiB pages), switches to
+; long mode and jumps into the high-half kernel via an absolute indirect call.
 
 global _start
 extern kernel_main
@@ -59,42 +59,30 @@ _start:
     mov [saved_magic], eax
 
     ; ── Page tables ──────────────────────────────────────────────────────────
-    ; pml4[0]   = identity map of the first 4 MiB (boot code, low-memory ABI
-    ;             structures, VGA buffer, multiboot info).
-    mov eax, pdp0_table
+    ; One page directory of 512 x 2 MiB pages covers phys 0..1 GiB. It is used
+    ; for both pml4[0] (identity: boot code, VGA buffer, multiboot info) and
+    ; pml4[256] (high-half window at 0xFFFF800000000000). 2 MiB pages work on
+    ; every x86-64 CPU; putting PS=1 directly in a PDPT entry would rely on
+    ; 1 GiB pages, which older/cheap CPUs don't have.
+    mov eax, pdp_table
     or  eax, 0x3
     mov [pml4_table], eax
-
-    ; pml4[256] = high-half window at 0xFFFF800000000000 (first 1 GiB phys).
-    mov eax, pdp_high_table
-    or  eax, 0x3
     mov [pml4_table + 256*8], eax
 
-    mov eax, pd0_table
+    mov eax, pd_table
     or  eax, 0x3
-    mov [pdp0_table], eax
+    mov [pdp_table], eax
 
-    mov edi, pd0_table
-    mov ecx, 2
-    mov eax, 0x83
-.fill_pd:
-    mov [edi], eax
-    add eax, 0x200000
-    add edi, 8
-    dec ecx
-    jnz .fill_pd
-
-    ; Map phys 0..1 GiB into the high-half window as 2 MiB huge pages.
-    mov edi, pdp_high_table
+    mov edi, pd_table
     xor eax, eax
     mov ecx, 512
-.fill_high:
+.fill_pd:
     mov [edi], eax
     or  dword [edi], 0x83
     add eax, 0x200000
     add edi, 8
     dec ecx
-    jnz .fill_high
+    jnz .fill_pd
 
     ; ── Long-mode setup ──────────────────────────────────────────────────────
     mov eax, pml4_table
@@ -130,8 +118,12 @@ _start64:
 
     mov rsp, stack_top
 
-    mov rdi, [saved_magic]
-    mov rsi, [saved_mb_info]
+    mov rdi, [rel saved_magic]
+    mov rsi, [rel saved_mb_info]
+    ; GRUB may place multiboot info above the 4 MiB low identity window; the
+    ; kernel reads it through the high-half mapping instead.
+    movabs rax, 0xFFFF800000000000
+    add rsi, rax
     and rsp, ~15
 
     ; The kernel lives at 0xFFFF800000000000+ — jump there with an absolute
@@ -148,9 +140,8 @@ _start64:
 section .boot.data progbits alloc write noexec align=4096
 
 pml4_table:       times 512 dq 0
-pdp0_table:       times 512 dq 0
-pd0_table:        times 512 dq 0
-pdp_high_table:   times 512 dq 0
+pdp_table:        times 512 dq 0
+pd_table:         times 512 dq 0
 
 ; ─── Global Descriptor Table ─────────────────────────────────────────────────
 align 16
