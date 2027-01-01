@@ -947,7 +947,7 @@ extern "C" fn sys_cwd(regs: *mut u64) {
                 set_result(regs, -1i64 as u64);
                 return;
             }
-            let pwd = crate::scheduler::with_vfs(|v| v.pwd());
+            let pwd = crate::scheduler::vfs_pwd().unwrap_or_else(|| alloc::string::String::from("/"));
             let bytes = pwd.as_bytes();
             let n = bytes.len().min(max.saturating_sub(1));
             unsafe {

@@ -247,7 +247,7 @@ fn request_ui_open(kind: u32, path: &str, exe: &str) -> bool {
     let abs = if path.is_empty() || path.starts_with('/') {
         alloc::string::String::from(path)
     } else {
-        let pwd = scheduler::with_vfs(|vfs| vfs.pwd());
+        let pwd = scheduler::vfs_pwd().unwrap_or_else(|| alloc::string::String::from("/"));
         let mut s = pwd;
         if !s.ends_with('/') {
             s.push('/');

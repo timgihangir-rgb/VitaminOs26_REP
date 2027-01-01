@@ -116,6 +116,32 @@ pub enum EntryType {
     Symlink,
 }
 
+// SHORTCUT: cwd вынесен в отдельную короткую копию под CWD_LOCK, чтобы
+// pwd/getcwd/переключение стола не ждали VFS_LOCK. Потолок: остальные
+// операции ФС (включая любую запись и disk wait) по-прежнему сериализует
+// VFS_LOCK. Upgrade path: очередь/async blockdev и отдельные bcache/WAL/META
+// локи (см. docs/fs.md).
+static CWD_VIEW: crate::sync::SleepCell<Option<String>> = crate::sync::SleepCell::new(None);
+static CWD_LOCK: crate::scheduler::TaskLock =
+    crate::scheduler::TaskLock::named(6, crate::scheduler::task_rank::VFS_CWD, "vfs_cwd");
+
+fn with_cwd_view<R>(f: impl FnOnce(&mut Option<String>) -> R) -> R {
+    let g = CWD_LOCK.acquire();
+    f(CWD_VIEW.get(&g))
+}
+
+pub(crate) fn init_cwd_view(cwd: String) {
+    with_cwd_view(|v| *v = Some(cwd));
+}
+
+pub fn cwd_view() -> Option<String> {
+    with_cwd_view(|v| v.clone())
+}
+
+pub(crate) fn store_cwd_view(path: &str) {
+    with_cwd_view(|v| *v = Some(path.to_string()));
+}
+
 pub struct Vfs {
     cwd: String,
     /// Односторонний chroot: корень дерева для всех путей и раскрутки
@@ -269,6 +295,13 @@ impl Vfs {
         self.cwd.clone()
     }
 
+    /// Подхватывает cwd, изменённый в обход VFS_LOCK (переключение стола).
+    pub(crate) fn refresh_cwd(&mut self) {
+        if let Some(c) = cwd_view() {
+            self.cwd = c;
+        }
+    }
+
     /// Ставит текущий каталог напрямую, без проверки существования.
     /// Нужен рабочим столам: cwd хранится в общем Vfs, поэтому при
     /// переключении стола мы возвращаем ему его собственный каталог.
@@ -276,6 +309,7 @@ impl Vfs {
     /// абсолютный.
     pub fn set_cwd(&mut self, path: &str) {
         self.cwd = path.to_string();
+        store_cwd_view(&self.cwd);
     }
 
     /// Односторонний chroot: все пути и абсолютные цели симлинков отныне
@@ -300,6 +334,7 @@ impl Vfs {
                 Some(n) if n.itype == vitafs::TYPE_DIR && allows(&n, crate::user::current_uid(), P_X) => {
                     self.root_ino = ino;
                     self.cwd = "/".to_string();
+                    store_cwd_view(&self.cwd);
                     true
                 }
                 _ => false,
@@ -445,6 +480,7 @@ impl Vfs {
             match vitafs::iget(sb, ino) {
                 Some(n) if n.itype == vitafs::TYPE_DIR && allows(&n, crate::user::current_uid(), P_X) => {
                     self.cwd = Self::parts_to_path(&parts);
+                    store_cwd_view(&self.cwd);
                     return true;
                 }
                 _ => {}

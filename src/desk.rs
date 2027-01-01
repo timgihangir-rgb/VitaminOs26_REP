@@ -120,11 +120,7 @@ fn new_desk(shell: usize, cwd: String) -> Desk {
 
 /// Снимает содержимое экрана стола `i` в его личный буфер.
 fn save(i: usize) {
-    let cwd = if scheduler::vfs_ready() {
-        Some(scheduler::with_vfs(|vfs| vfs.pwd()))
-    } else {
-        None
-    };
+    let cwd = scheduler::vfs_pwd();
     let cur = vga::hw_cursor_pos();
     with_desks(|ds| {
         if let Some(d) = ds.get_mut(i).and_then(|x| x.as_mut()) {
@@ -146,9 +142,7 @@ fn load(i: usize) {
         Some(core::mem::take(&mut d.cwd))
     });
     if let Some(cwd) = cwd {
-        if scheduler::vfs_ready() {
-            scheduler::with_vfs(|vfs| vfs.set_cwd(&cwd));
-        }
+        scheduler::vfs_set_cwd(&cwd);
         with_desks(|ds| {
             if let Some(d) = ds.get_mut(i).and_then(|x| x.as_mut()) {
                 d.cwd = cwd;

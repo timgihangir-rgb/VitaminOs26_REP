@@ -209,6 +209,7 @@ static TASK_LOCK_TOP: [AtomicU16; MAX_TASKS] = [
 /// Порядок захвата sleepable-локов: меньший ранг — внешний.
 pub mod task_rank {
     pub const VFS: u8 = 10;
+    pub const VFS_CWD: u8 = 15;
     pub const DISK: u8 = 20;
     pub const EHCI: u8 = 25;
     pub const USB_CTRL: u8 = 30;
@@ -582,6 +583,7 @@ pub fn init() {
 
 /// Передаёт единственный экземпляр Vfs ядру (вызывается до включения таймера).
 pub fn set_vfs(vfs: Vfs) {
+    crate::vfs::init_cwd_view(vfs.pwd());
     let _ = VFS.init(vfs);
 }
 
@@ -793,11 +795,33 @@ impl Drop for VfsOpGuard {
     }
 }
 
+/// Быстрый pwd без VFS_LOCK: читает отдельную копию cwd, которую не блокирует
+/// долгая дисковая операция (нужен шеллу и UI даже при занятом VFS).
+pub fn vfs_pwd() -> Option<alloc::string::String> {
+    if vfs_ready() {
+        crate::vfs::cwd_view()
+    } else {
+        None
+    }
+}
+
+/// Смена cwd без VFS_LOCK. Операция VFS, уже идущая в этот момент, работает
+/// со своим снимком cwd и не ломается; следующий with_vfs подхватит новый путь.
+pub fn vfs_set_cwd(path: &str) {
+    if vfs_ready() {
+        crate::vfs::store_cwd_view(path);
+    }
+}
+
 /// Выполняет `f` с доступом к VFS (внутри реентерабельного лока).
 pub fn with_vfs<R>(f: impl FnOnce(&mut Vfs) -> R) -> R {
     let g = vfs_lock_yield();
+    let first = g.first;
     let _op = VfsOpGuard::new();
     let vfs = VFS.get(&g).expect("VFS is not initialized");
+    if first {
+        vfs.refresh_cwd();
+    }
     f(vfs)
 }
 
